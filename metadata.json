@@ -1,0 +1,6 @@
+{
+  "name": "AWM AI CYBER SECURITY PLATFORM",
+  "description": "Enterprise Security Testing, Engineering & Intelligence. Built by AWM. Engineered by Eng. Abdulkadir Mohamud.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,57 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --awm-bg: #070b14;
+    --awm-surface: #0c1322;
+    --awm-surface-elevated: #111a2e;
+    --awm-border: rgba(148, 163, 184, 0.16);
+    --awm-accent: #0ea5e9;
+    --awm-accent-bright: #38bdf8;
+    --awm-text: #f1f5f9;
+    --awm-muted: #94a3b8;
+  }
+
+  html,
+  body {
+    background-color: #070b14;
+    color: #f1f5f9;
+    font-family: var(--font-dm-sans), system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-jakarta), system-ui, sans-serif;
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-jetbrains), ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle dark scrollbar */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #070b14;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1e293b;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #334155;
+}

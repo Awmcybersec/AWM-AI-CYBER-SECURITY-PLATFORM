@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=AWM Engagement Workspace
+Comment=Browse /workspace and /home/awmkali
+Exec=thunar /workspace
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileManager;

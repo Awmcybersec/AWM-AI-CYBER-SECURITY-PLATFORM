@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=AWM Kali Terminal
+Comment=Launch XFCE Terminal inside /workspace
+Exec=xfce4-terminal --working-directory=/workspace
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
