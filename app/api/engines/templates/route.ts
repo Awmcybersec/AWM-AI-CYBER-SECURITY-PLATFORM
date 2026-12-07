@@ -17,12 +17,15 @@ import {
   getEngineErrorStatus,
   getTenantScope,
 } from '@/lib/tenant/rbac';
+import { getContentLengthError } from '@/lib/security/request-limits';
 
 export async function GET(req: NextRequest) {
   const auth = requireAuth(req, 'viewer');
   if (auth.errorResponse) return auth.errorResponse;
 
   const scope = getTenantScope(auth.ctx.user);
+  const lengthError = getContentLengthError(req, 1024 * 1024, 'Template');
+  if (lengthError) return NextResponse.json({ error: lengthError }, { status: 413 });
   const db = getDb();
   const rows = db
     .prepare(
@@ -43,11 +46,14 @@ export async function GET(req: NextRequest) {
   }>;
 
   const custom = filterTenantRows(auth.ctx.user, rows, { allowPlatformBaseline: true });
-  return NextResponse.json({
-    feedMetadata: TEMPLATE_FEED_METADATA,
-    builtinTemplates: BUILTIN_AWM_TEMPLATES,
-    customTemplates: custom,
-  });
+  return NextResponse.json(
+    {
+      feedMetadata: TEMPLATE_FEED_METADATA,
+      builtinTemplates: BUILTIN_AWM_TEMPLATES,
+      customTemplates: custom,
+    },
+    { headers: { 'Cache-Control': 'no-store, private', 'X-Content-Type-Options': 'nosniff' } }
+  );
 }
 
 export async function POST(req: NextRequest) {
@@ -58,7 +64,10 @@ export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
   try {
     if (body?.action === 'validate') {
-      return NextResponse.json(parseAndValidateTemplate(String(body.yamlContent || '')));
+      return NextResponse.json(
+        parseAndValidateTemplate(String(body.yamlContent || '')),
+        { headers: { 'Cache-Control': 'no-store, private', 'X-Content-Type-Options': 'nosniff' } }
+      );
     }
     if (body?.action === 'save') {
       const saved = saveCustomTemplate(
@@ -78,7 +87,9 @@ export async function POST(req: NextRequest) {
         details: { name: saved.template.info.name },
         ipAddress: getClientIp(req),
       });
-      return NextResponse.json(saved);
+      return NextResponse.json(saved, {
+        headers: { 'Cache-Control': 'no-store, private', 'X-Content-Type-Options': 'nosniff' },
+      });
     }
 
     const runtimeId = typeof body?.runtimeId === 'string' && body.runtimeId.trim() ? body.runtimeId.trim() : 'native_awm';
@@ -112,7 +123,9 @@ export async function POST(req: NextRequest) {
             approvalId: body?.approvalId,
             startedBy: auth.ctx.user.email,
           });
-    return NextResponse.json(result);
+    return NextResponse.json(result, {
+      headers: { 'Cache-Control': 'no-store, private', 'X-Content-Type-Options': 'nosniff' },
+    });
   } catch (err) {
     return NextResponse.json(
       { error: toSafePublicError(err, 'Template scanner failed', 'engine_templates_error') },

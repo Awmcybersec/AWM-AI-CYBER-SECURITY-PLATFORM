@@ -165,6 +165,9 @@ export async function runNetworkDiscovery(params: {
   results: PortScanResult[];
   capabilityNote: string;
 }> {
+  if (typeof params.targetHost !== 'string' || params.targetHost.trim().length === 0) {
+    throw new Error('Network targetHost is required.');
+  }
   const cleanHost = params.targetHost.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].trim();
   const effOrgId = params.organizationId || 'org-default-enterprise';
   const effDeptId = params.departmentId ?? null;

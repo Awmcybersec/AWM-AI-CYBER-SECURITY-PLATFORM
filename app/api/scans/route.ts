@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { getDb } from '@/lib/db';
+import { redactSensitiveData } from '@/lib/security/redaction';
 import { filterTenantRows, getTenantScope } from '@/lib/tenant/rbac';
 
 export async function GET(req: NextRequest) {
@@ -27,6 +28,8 @@ export async function GET(req: NextRequest) {
   query += ' ORDER BY created_at DESC LIMIT 150';
 
   const rows = db.prepare(query).all(...args) as Array<{ organization_id?: string | null; department_id?: string | null }>;
-  const scans = filterTenantRows(auth.ctx.user, rows).slice(0, 100);
-  return NextResponse.json({ scans });
+  const scans = redactSensitiveData(filterTenantRows(auth.ctx.user, rows).slice(0, 100), {
+    includePersonalData: true,
+  });
+  return NextResponse.json({ scans }, { headers: { 'Cache-Control': 'no-store, private' } });
 }

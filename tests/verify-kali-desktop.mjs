@@ -439,6 +439,7 @@ async function run() {
     });
     assert.equal(zipRes.status, 200, `Export ZIP failed: ${zipRes.text}`);
     assert.ok(zipRes.headers.get('content-type')?.includes('application/zip'));
+    assert.match(zipRes.headers.get('cache-control') || '', /no-store/i);
     fs.writeFileSync(ZIP_CHECK_PATH, zipRes.buf);
 
     const zipObj = await JSZip.loadAsync(zipRes.buf);
@@ -451,6 +452,8 @@ async function run() {
     assert.ok(!names.some((n) => n.startsWith('node_modules/')), 'node_modules leaked into ZIP');
     assert.ok(!names.some((n) => n.startsWith('.next/')), '.next leaked into ZIP');
     assert.ok(!names.some((n) => n.startsWith('data/awm-platform.db')), 'live DB leaked into ZIP');
+    assert.ok(!names.some((n) => n.startsWith('data/')), 'Runtime data directory leaked into ZIP');
+    assert.ok(!names.some((n) => /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|sqlite|sqlite3|db)$/i.test(n)), 'Private key or database file leaked into ZIP');
 
     await execFileAsync('unzip', ['-t', ZIP_CHECK_PATH]);
     console.log(`[9/9] Project ZIP archive verified (${names.length} files, ${Math.round(zipRes.buf.length / 1024)} KB, unzip -t PASS)`);

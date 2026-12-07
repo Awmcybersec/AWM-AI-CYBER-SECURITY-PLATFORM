@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Box,
@@ -11,6 +11,7 @@ import {
   ShieldAlert,
   Smartphone,
   Upload,
+  RadioTower,
 } from 'lucide-react';
 import { apiFetch, severityLabelClass } from '../awm-api';
 import {
@@ -901,6 +902,225 @@ export function MobileStudio() {
             )}
           </div>
         </div>
+      </div>
+
+      <StudioFindingsPane telemetry={telemetry} />
+    </div>
+  );
+}
+
+type IotOtProtocol = {
+  name: string;
+  port?: number | null;
+  exposure: 'internal' | 'external' | 'unknown';
+  transportSecurity: 'encrypted' | 'cleartext' | 'unknown';
+  authentication: 'required' | 'none' | 'unknown';
+};
+
+type IotOtIssue = {
+  title: string;
+  severity: Severity;
+  detail: string;
+  remediation: string;
+};
+
+interface IotOtAsset {
+  id: string;
+  device_key: string;
+  display_name: string;
+  device_class: string;
+  ip_address: string | null;
+  manufacturer: string;
+  model: string;
+  firmware_version: string;
+  source_type: string;
+  last_seen_at: string;
+  protocols: IotOtProtocol[];
+  latestAssessment: IotOtIssue[];
+}
+
+interface IotOtAssessmentResponse {
+  scanId: string;
+  mode: 'passive';
+  sourceType: string;
+  discoveredAssets: number;
+  updatedAssets: number;
+  assessedDevices: number;
+  findingCount: number;
+  networkProbesPerformed: false;
+  results: Array<{
+    deviceId: string;
+    assetId: string;
+    findings: IotOtIssue[];
+  }>;
+}
+
+const SAMPLE_IOT_OT_INVENTORY = JSON.stringify(
+  {
+    sourceType: 'passive_sensor_export',
+    devices: [
+      {
+        deviceId: 'plc-line-01',
+        displayName: 'Packaging Line PLC',
+        deviceClass: 'ot',
+        ipAddress: '192.0.2.15',
+        manufacturer: 'Example Controls',
+        model: 'PLC-100',
+        firmwareVersion: '1.2.0',
+        criticality: 'high',
+        protocols: [
+          {
+            name: 'modbus',
+            port: 502,
+            exposure: 'external',
+            transportSecurity: 'cleartext',
+            authentication: 'none',
+          },
+        ],
+      },
+    ],
+  },
+  null,
+  2
+);
+
+const IOT_OT_LEARNING: LearningGuideContent = {
+  whatIsTested: 'Source-reported device class, firmware metadata, transport security, authentication state, and exposure labels for known IoT/OT protocols.',
+  whyItMatters: 'Unencrypted, unauthenticated, or externally reported industrial control services can indicate unsafe segmentation or management-plane configuration.',
+  engineMechanism: 'Imports bounded JSON records from passive sensors, read-only management exports, CMDBs, or analyst-reviewed inventory; it performs no network probes or device commands.',
+  interpretingResults: 'Findings are tentative source-backed observations. Confirm them with device owners and authorized network telemetry before treating exposure as verified.',
+  remediationFocus: 'Restrict OT management paths, require authentication and encryption where supported, and track firmware posture through an authorized maintenance process.',
+};
+
+export function IotOtStudio() {
+  const [mode, setMode] = useState<StudioMode>('professional');
+  const [inventoryJson, setInventoryJson] = useState(SAMPLE_IOT_OT_INVENTORY);
+  const [assets, setAssets] = useState<IotOtAsset[]>([]);
+  const [result, setResult] = useState<IotOtAssessmentResponse | null>(null);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const telemetry = useEngineTelemetry('iot_ot', running);
+
+  useEffect(() => {
+    let active = true;
+    apiFetch<{ assets: IotOtAsset[] }>('/api/engines/iot-ot')
+      .then((response) => {
+        if (active) setAssets(response.assets || []);
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : 'Could not load IoT/OT inventory');
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const runAssessment = async () => {
+    setRunning(true);
+    setError(null);
+    try {
+      const response = await apiFetch<IotOtAssessmentResponse>('/api/engines/iot-ot', {
+        method: 'POST',
+        body: inventoryJson,
+      });
+      setResult(response);
+      const inventory = await apiFetch<{ assets: IotOtAsset[] }>('/api/engines/iot-ot');
+      setAssets(inventory.assets || []);
+      await telemetry.refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'IoT/OT inventory assessment failed');
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <StudioWorkspaceHeader
+        engineId="iot_ot"
+        title="IoT & OT Passive Inventory Assessment"
+        subtitle="Import reviewed device observations, persist tenant-scoped inventory, and link protocol risks to evidence"
+        mode={mode}
+        onModeChange={setMode}
+        targetInput={`${assets.length} inventoried device(s)`}
+        requiresApproval={false}
+        telemetry={telemetry}
+        learningGuide={IOT_OT_LEARNING}
+        capabilityBadge="PASSIVE IMPORT ONLY · NO NETWORK PROBES OR DEVICE COMMANDS"
+        rightToolbar={
+          <button
+            onClick={runAssessment}
+            disabled={running || !inventoryJson.trim()}
+            className="px-3 py-1.5 text-xs font-medium bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white rounded flex items-center gap-1.5"
+          >
+            <RadioTower className="w-3.5 h-3.5" />
+            <span>{running ? 'Assessing Inventory...' : 'Import & Assess'}</span>
+          </button>
+        }
+      />
+
+      <div className="px-3 py-2 bg-[#090f1d] border border-amber-500/30 rounded text-[11px] font-mono text-amber-300">
+        Source observations are not independently verified. This workflow does not contact device IPs, scan ports,
+        send SNMP/industrial protocol requests, or issue endpoint commands.
+      </div>
+
+      {error && (
+        <div className="px-3 py-2 bg-rose-950/40 border border-rose-500/40 rounded text-xs text-rose-300">{error}</div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+        <section className="lg:col-span-6 bg-[#0c1322] border border-slate-800/90 rounded-lg p-3 space-y-2">
+          <div className="text-xs font-semibold text-white">Passive inventory JSON (max 250 devices / 2 MB)</div>
+          <textarea
+            value={inventoryJson}
+            onChange={(event) => setInventoryJson(event.target.value)}
+            spellCheck={false}
+            aria-label="Passive IoT and OT inventory JSON"
+            className="w-full h-[420px] p-2.5 bg-[#070b14] border border-slate-800 rounded font-mono text-xs text-slate-200 focus:outline-none focus:border-sky-500"
+          />
+        </section>
+
+        <section className="lg:col-span-6 bg-[#0c1322] border border-slate-800/90 rounded-lg p-3 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-white">Tenant Inventory</span>
+            <span className="font-mono text-[11px] text-slate-400">{assets.length} device(s)</span>
+          </div>
+          {result && (
+            <div className="p-2 bg-[#070b14] border border-sky-500/30 rounded text-[11px] font-mono text-sky-300">
+              Passive run {result.scanId}: {result.discoveredAssets} new · {result.updatedAssets} updated ·{' '}
+              {result.findingCount} evidence-linked finding(s); no network probes performed.
+            </div>
+          )}
+          <div className="max-h-[220px] overflow-auto space-y-2">
+            {assets.length === 0 ? (
+              <div className="py-8 text-xs text-slate-500 text-center">No passive inventory records have been imported.</div>
+            ) : (
+              assets.map((asset) => (
+                <div key={asset.id} className="p-2 bg-[#070b14] border border-slate-800 rounded">
+                  <div className="flex flex-wrap justify-between gap-1 text-xs text-white">
+                    <span>{asset.display_name}</span>
+                    <span className="font-mono text-slate-400">{asset.device_class}</span>
+                  </div>
+                  <div className="mt-1 text-[11px] font-mono text-slate-400">
+                    {asset.ip_address || 'No IP reported'} · {asset.manufacturer || 'Unknown manufacturer'}{' '}
+                    {asset.model} · firmware {asset.firmware_version || 'unknown'}
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-500">
+                    Source: {asset.source_type} · protocols: {asset.protocols.map((protocol) => protocol.name).join(', ') || 'none'}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+          {result?.results.flatMap((device) => device.findings).map((finding, index) => (
+            <div key={`${finding.title}-${index}`} className="p-2 bg-[#070b14] border border-amber-500/30 rounded">
+              <div className={`text-xs font-semibold ${severityLabelClass(finding.severity)}`}>{finding.severity.toUpperCase()}</div>
+              <div className="mt-1 text-xs text-white">{finding.title}</div>
+              <div className="mt-1 text-[11px] text-slate-400">{finding.detail}</div>
+              <div className="mt-1 text-[11px] text-cyan-300">Review: {finding.remediation}</div>
+            </div>
+          ))}
+        </section>
       </div>
 
       <StudioFindingsPane telemetry={telemetry} />

@@ -48,6 +48,10 @@ interface SastIssue {
   remediation: string;
 }
 
+const SAST_MAX_FILES = 50;
+const SAST_MAX_BYTES = 2 * 1024 * 1024;
+const SAST_SOURCE_EXTENSION = /\.(?:js|jsx|ts|tsx|py|java|php|go|c|cpp|h|hpp)$/i;
+
 const SAST_SAMPLE_PROJECT: { name: string; files: SastSourceFile[] } = {
   name: 'awm-sample-node-py-service',
   files: [
@@ -117,9 +121,12 @@ export function SastStudio() {
   const [sevFilter, setSevFilter] = useState<string>('all');
   const [selectedIssueIdx, setSelectedIssueIdx] = useState<number>(0);
   const [running, setRunning] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const [result, setResult] = useState<{ scanId: string; filesScanned: number; issues: SastIssue[] } | null>(null);
   const fileUploadRef = useRef<HTMLInputElement | null>(null);
+  const projectFolderUploadRef = useRef<HTMLInputElement | null>(null);
 
   const telemetry = useEngineTelemetry('sast', running);
 
@@ -135,38 +142,112 @@ export function SastStudio() {
 
   const selectedIssue = filteredIssues[selectedIssueIdx] || null;
 
+  const invalidateAnalysis = () => {
+    setResult(null);
+    setSelectedIssueIdx(0);
+  };
+
   const updateActiveContent = (nextContent: string) => {
     if (!activeFile) return;
     setFiles((prev) =>
       prev.map((f) => (f.filename === activeFile.filename ? { ...f, content: nextContent } : f))
     );
+    setUploadNotice(null);
+    invalidateAnalysis();
   };
 
   const handleAddFile = () => {
-    const clean = newFilename.trim();
+    const clean = newFilename.trim().replace(/\\/g, '/');
     if (!clean) return;
+    if (clean.startsWith('/') || clean.split('/').includes('..')) {
+      setError('Source file paths must stay inside the project workspace.');
+      return;
+    }
     if (files.some((f) => f.filename === clean)) {
       setActiveFilename(clean);
       setNewFilename('');
       return;
     }
+    if (files.length >= SAST_MAX_FILES) {
+      setError(`SAST accepts at most ${SAST_MAX_FILES} source files per project.`);
+      return;
+    }
     setFiles((prev) => [...prev, { filename: clean, content: '// Paste or type source code\n' }]);
     setActiveFilename(clean);
     setNewFilename('');
+    setError(null);
+    setUploadNotice(null);
+    invalidateAnalysis();
   };
 
   const handleUploadFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    const loaded: SastSourceFile[] = [];
-    for (const f of Array.from(fileList).slice(0, 20)) {
-      const text = await f.text();
-      loaded.push({ filename: f.name, content: text });
+    setUploading(true);
+    setError(null);
+    setUploadNotice(null);
+    try {
+      const nextFiles = new Map(files.map((file) => [file.filename, file]));
+      let totalBytes = files.reduce((total, file) => total + new TextEncoder().encode(file.content).byteLength, 0);
+      const loaded: SastSourceFile[] = [];
+      let skippedFiles = 0;
+
+      for (const file of Array.from(fileList)) {
+        const filename = (file.webkitRelativePath || file.name).replace(/\\/g, '/');
+        if (
+          !filename ||
+          filename.startsWith('/') ||
+          filename.split('/').some((part) => part === '..' || part === '')
+        ) {
+          throw new Error(`Invalid project-relative source path: ${filename || file.name}`);
+        }
+        if (!SAST_SOURCE_EXTENSION.test(filename)) {
+          skippedFiles += 1;
+          continue;
+        }
+
+        const existing = nextFiles.get(filename);
+        if (!existing && nextFiles.size >= SAST_MAX_FILES) {
+          throw new Error(`SAST accepts at most ${SAST_MAX_FILES} source files per project.`);
+        }
+
+        const content = await file.text();
+        const existingBytes = existing ? new TextEncoder().encode(existing.content).byteLength : 0;
+        const contentBytes = new TextEncoder().encode(content).byteLength;
+        if (totalBytes - existingBytes + contentBytes > SAST_MAX_BYTES) {
+          throw new Error('Total source content exceeds the 2MB SAST analysis limit.');
+        }
+        const sourceFile = { filename, content };
+        nextFiles.set(filename, sourceFile);
+        totalBytes = totalBytes - existingBytes + contentBytes;
+        loaded.push(sourceFile);
+      }
+
+      if (loaded.length === 0) {
+        throw new Error('No supported source files were selected.');
+      }
+
+      setFiles(Array.from(nextFiles.values()));
+      setActiveFilename(loaded[0].filename);
+      setUploadNotice(
+        skippedFiles > 0
+          ? `Loaded ${loaded.length} supported source file(s); skipped ${skippedFiles} unsupported file(s).`
+          : `Loaded ${loaded.length} source file(s) from the selection.`
+      );
+      invalidateAnalysis();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load source files');
+    } finally {
+      setUploading(false);
     }
-    setFiles((prev) => {
-      const existingNames = new Set(loaded.map((l) => l.filename));
-      return [...prev.filter((p) => !existingNames.has(p.filename)), ...loaded];
-    });
-    if (loaded[0]) setActiveFilename(loaded[0].filename);
+  };
+
+  const handleRemoveFile = (filename: string) => {
+    const nextFiles = files.filter((file) => file.filename !== filename);
+    setFiles(nextFiles);
+    if (activeFilename === filename) setActiveFilename(nextFiles[0]?.filename || '');
+    setError(null);
+    setUploadNotice(null);
+    invalidateAnalysis();
   };
 
   const runScan = async () => {
@@ -212,10 +293,11 @@ export function SastStudio() {
           <div className="flex items-center gap-2">
             <button
               onClick={() => fileUploadRef.current?.click()}
+              disabled={uploading}
               className="px-2.5 py-1.5 text-xs bg-[#070b14] hover:bg-[#111a2e] border border-slate-700 text-slate-200 rounded flex items-center gap-1.5"
             >
               <Upload className="w-3.5 h-3.5 text-sky-400" />
-              <span>Upload Files</span>
+              <span>{uploading ? 'Loading Files...' : 'Upload Files'}</span>
             </button>
             <input
               ref={fileUploadRef}
@@ -223,11 +305,36 @@ export function SastStudio() {
               multiple
               accept=".js,.jsx,.ts,.tsx,.py,.java,.php,.go,.c,.cpp,.h,.hpp"
               className="hidden"
-              onChange={(e) => handleUploadFiles(e.target.files)}
+              onChange={(e) => {
+                void handleUploadFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <button
+              onClick={() => projectFolderUploadRef.current?.click()}
+              disabled={uploading}
+              className="px-2.5 py-1.5 text-xs bg-[#070b14] hover:bg-[#111a2e] border border-slate-700 text-slate-200 rounded flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <FileCode className="w-3.5 h-3.5 text-sky-400" />
+              <span>Upload Project Folder</span>
+            </button>
+            <input
+              ref={(input) => {
+                projectFolderUploadRef.current = input;
+                input?.setAttribute('webkitdirectory', '');
+              }}
+              type="file"
+              multiple
+              accept=".js,.jsx,.ts,.tsx,.py,.java,.php,.go,.c,.cpp,.h,.hpp"
+              className="hidden"
+              onChange={(e) => {
+                void handleUploadFiles(e.target.files);
+                e.target.value = '';
+              }}
             />
             <button
               onClick={runScan}
-              disabled={running || files.length === 0}
+              disabled={running || uploading || files.length === 0}
               className="px-3 py-1.5 text-xs font-medium bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white rounded flex items-center gap-1.5"
             >
               <Play className="w-3.5 h-3.5" />
@@ -239,6 +346,11 @@ export function SastStudio() {
 
       {error && (
         <div className="px-3 py-2 bg-rose-950/40 border border-rose-500/40 rounded text-xs text-rose-300">{error}</div>
+      )}
+      {uploadNotice && (
+        <div className="px-3 py-2 bg-sky-950/30 border border-sky-500/30 rounded text-xs text-sky-200">
+          {uploadNotice}
+        </div>
       )}
 
       {/* 3-Pane Enterprise IDE Layout */}
@@ -255,6 +367,9 @@ export function SastStudio() {
                 setProjectName(SAST_SAMPLE_PROJECT.name);
                 setFiles(SAST_SAMPLE_PROJECT.files);
                 setActiveFilename(SAST_SAMPLE_PROJECT.files[0].filename);
+                setError(null);
+                setUploadNotice(null);
+                invalidateAnalysis();
               }}
               className="text-[11px] font-mono text-sky-400 hover:text-sky-300"
             >
@@ -265,6 +380,7 @@ export function SastStudio() {
           <div className="p-2.5 border-b border-slate-800/80 space-y-2">
             <input
               value={projectName}
+              disabled={uploading}
               onChange={(e) => setProjectName(e.target.value)}
               placeholder="Project identifier"
               className="w-full px-2.5 py-1.5 text-xs font-mono bg-[#070b14] border border-slate-700/80 rounded text-slate-200"
@@ -272,6 +388,7 @@ export function SastStudio() {
             <div className="flex gap-1.5">
               <input
                 value={newFilename}
+                disabled={uploading}
                 onChange={(e) => setNewFilename(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && handleAddFile()}
                 placeholder="src/auth.ts"
@@ -279,8 +396,9 @@ export function SastStudio() {
               />
               <button
                 onClick={handleAddFile}
+                disabled={uploading}
                 title="Add Source File"
-                className="px-2 py-1 bg-[#111a2e] hover:bg-sky-700 border border-slate-700 text-slate-200 rounded"
+                className="px-2 py-1 bg-[#111a2e] hover:bg-sky-700 border border-slate-700 text-slate-200 rounded disabled:opacity-50"
               >
                 <FilePlus2 className="w-3.5 h-3.5" />
               </button>
@@ -288,23 +406,25 @@ export function SastStudio() {
           </div>
 
           <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+            <div className="px-2.5 py-1 text-[10px] font-mono text-slate-500">
+              {files.length}/{SAST_MAX_FILES} files · {Math.ceil(files.reduce((total, file) => total + new TextEncoder().encode(file.content).byteLength, 0) / 1024)}KB / 2048KB
+            </div>
             {files.map((f) => {
               const count = (result?.issues || []).filter((i) => i.filename === f.filename).length;
               const active = activeFile?.filename === f.filename;
               return (
-                <div
-                  key={f.filename}
-                  onClick={() => setActiveFilename(f.filename)}
-                  className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-xs cursor-pointer ${
-                    active
-                      ? 'bg-sky-600/20 border border-sky-500/40 text-sky-200'
-                      : 'text-slate-300 hover:bg-[#111a2e] border border-transparent'
-                  }`}
-                >
-                  <div className="flex items-center gap-1.5 min-w-0">
+                <div key={f.filename} className="flex items-center gap-2 px-2.5 py-1.5 rounded text-xs">
+                  <button
+                    type="button"
+                    disabled={uploading}
+                    onClick={() => setActiveFilename(f.filename)}
+                    className={`flex items-center gap-1.5 min-w-0 flex-1 text-left ${
+                      active ? 'text-sky-200' : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
                     <FileCode className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <span className="font-mono text-[11px] truncate">{f.filename}</span>
-                  </div>
+                  </button>
                   <div className="flex items-center gap-1.5 shrink-0">
                     {count > 0 && (
                       <span className="font-mono text-[10px] px-1 border border-rose-500/40 text-rose-300 rounded">
@@ -313,10 +433,8 @@ export function SastStudio() {
                     )}
                     {files.length > 1 && (
                       <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setFiles((prev) => prev.filter((item) => item.filename !== f.filename));
-                        }}
+                        onClick={() => handleRemoveFile(f.filename)}
+                        disabled={uploading}
                         className="text-slate-500 hover:text-rose-400"
                         title="Remove file"
                       >
@@ -374,6 +492,7 @@ export function SastStudio() {
               </div>
               <textarea
                 value={activeFile?.content || ''}
+                disabled={uploading}
                 onChange={(e) => updateActiveContent(e.target.value)}
                 spellCheck={false}
                 className="flex-1 w-full p-2.5 bg-[#070b14] text-xs font-mono text-slate-200 focus:outline-none resize-none"

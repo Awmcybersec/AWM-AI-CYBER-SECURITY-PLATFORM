@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { getDb } from '@/lib/db';
+import { redactSensitiveData } from '@/lib/security/redaction';
 import { canAccessTenantResource, filterTenantRows, getTenantScope } from '@/lib/tenant/rbac';
 
 export async function GET(req: NextRequest) {
@@ -17,8 +18,10 @@ export async function GET(req: NextRequest) {
     )
     .all(organizationId, auth.ctx.user.id) as Array<{ organization_id?: string | null; department_id?: string | null }>;
 
-  const notifications = filterTenantRows(auth.ctx.user, rows).slice(0, 50);
-  return NextResponse.json({ notifications });
+  const notifications = redactSensitiveData(filterTenantRows(auth.ctx.user, rows).slice(0, 50), {
+    includePersonalData: true,
+  });
+  return NextResponse.json({ notifications }, { headers: { 'Cache-Control': 'no-store, private' } });
 }
 
 export async function PATCH(req: NextRequest) {

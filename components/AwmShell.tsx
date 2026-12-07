@@ -63,7 +63,7 @@ import { ApiSecurityStudio, TemplatesStudio } from './studios/TemplatesAndApiStu
 import { DnsTlsStudio, ReconStudio } from './studios/ReconAndTlsStudios';
 import { AuthAccessStudio, JwtAnalyzerStudio } from './studios/AuthAndJwtStudios';
 import { SastStudio, ScaStudio, SecretsStudio } from './studios/CodeAndSupplyChainStudios';
-import { CloudIacStudio, ContainerStudio, MobileStudio } from './studios/InfraAndMobileStudios';
+import { CloudIacStudio, ContainerStudio, IotOtStudio, MobileStudio } from './studios/InfraAndMobileStudios';
 import { OastStudio, WebSocketStudio } from './studios/RealtimeAndOastStudios';
 import RuntimeManagerView from './studios/RuntimeManagerView';
 import TerminalStudio from './studios/TerminalStudio';
@@ -194,11 +194,12 @@ const NAV_GROUPS: NavGroup[] = [
     ],
   },
   {
-    label: 'Infra, Mobile & OAST',
+    label: 'Infra, Mobile, IoT/OT & OAST',
     items: [
       { id: 'container', label: 'Container Security', icon: Box },
       { id: 'cloud_iac', label: 'Cloud & Infrastructure', icon: Cloud },
       { id: 'mobile', label: 'Mobile Security', icon: Smartphone },
+      { id: 'iot_ot', label: 'IoT & OT Inventory', icon: RadioTower },
       { id: 'websocket', label: 'WebSocket Security', icon: Cable },
       { id: 'oast', label: 'OAST', icon: Radio },
     ],
@@ -469,6 +470,8 @@ export default function AwmShell({
         return <CloudIacStudio />;
       case 'mobile':
         return <MobileStudio />;
+      case 'iot_ot':
+        return <IotOtStudio />;
       case 'websocket':
         return <WebSocketStudio />;
       case 'oast':

@@ -3,6 +3,7 @@ import JSZip from 'jszip';
 import { requireAuth } from '@/lib/auth';
 import { getDb } from '@/lib/db';
 import { writeAuditLog } from '@/lib/platform/jobs';
+import { redactSensitiveText } from '@/lib/security/redaction';
 import { hasPermission } from '@/lib/tenant/rbac';
 import {
   getAuthorizedSseProject,
@@ -10,10 +11,21 @@ import {
   getVersionFiles,
 } from '@/lib/sse/service';
 
+const noStoreHeaders = { 'Cache-Control': 'no-store, private', 'X-Content-Type-Options': 'nosniff' };
+
 function mapErrorStatus(msg: string): number {
   if (msg.startsWith('FORBIDDEN:')) return 403;
   if (msg.startsWith('NOT_FOUND:')) return 404;
   return 400;
+}
+
+function getProjectVersionId(projectId: string, organizationId: string, versionId: string): string | null {
+  const row = getDb()
+    .prepare(
+      'SELECT id FROM sse_project_versions WHERE id = ? AND project_id = ? AND organization_id = ?'
+    )
+    .get(versionId, projectId, organizationId) as { id: string } | undefined;
+  return row?.id ?? null;
 }
 
 export async function GET(
@@ -32,13 +44,17 @@ export async function GET(
 
     if (action === 'zip') {
       if (!hasPermission(auth.ctx.user, 'export_reports') && !hasPermission(auth.ctx.user, 'access_evidence')) {
-        return NextResponse.json({ error: 'Missing export/download permission.' }, { status: 403 });
+        return NextResponse.json({ error: 'Missing export/download permission.' }, { status: 403, headers: noStoreHeaders });
       }
       const targetVerId = versionId || project.active_version_id || project.original_version_id;
       if (!targetVerId) {
-        return NextResponse.json({ error: 'No snapshot version available to export.' }, { status: 404 });
+        return NextResponse.json({ error: 'No snapshot version available to export.' }, { status: 404, headers: noStoreHeaders });
       }
-      const files = getVersionFiles(targetVerId);
+      const authorizedVersionId = getProjectVersionId(project.id, project.organization_id, targetVerId);
+      if (!authorizedVersionId) {
+        return NextResponse.json({ error: 'Project version snapshot not found.' }, { status: 404, headers: noStoreHeaders });
+      }
+      const files = getVersionFiles(authorizedVersionId);
       const zip = new JSZip();
       for (const f of files) {
         zip.file(f.path, f.content);
@@ -50,23 +66,31 @@ export async function GET(
         headers: {
           'Content-Type': 'application/zip',
           'Content-Disposition': `attachment; filename="${safeName}-${targetVerId}.zip"`,
+          ...noStoreHeaders,
         },
       });
     }
 
     const bundle = getSseWorkspaceOverview(auth.ctx.user, project.id);
     if (versionId) {
+      const authorizedVersionId = getProjectVersionId(project.id, project.organization_id, versionId);
+      if (!authorizedVersionId) {
+        return NextResponse.json(
+          { error: 'Project version snapshot not found.' },
+          { status: 404, headers: noStoreHeaders }
+        );
+      }
       return NextResponse.json({
         ...bundle,
-        requestedVersionFiles: getVersionFiles(versionId),
-      });
+        requestedVersionFiles: getVersionFiles(authorizedVersionId),
+      }, { headers: noStoreHeaders });
     }
-    return NextResponse.json(bundle);
+    return NextResponse.json(bundle, { headers: noStoreHeaders });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to load project.';
     return NextResponse.json(
-      { error: msg.replace(/^(FORBIDDEN|NOT_FOUND):/, '').trim() },
-      { status: mapErrorStatus(msg) }
+      { error: redactSensitiveText(msg.replace(/^(FORBIDDEN|NOT_FOUND):/, '').trim(), { includePersonalData: true }) },
+      { status: mapErrorStatus(msg), headers: noStoreHeaders }
     );
   }
 }
@@ -100,12 +124,12 @@ export async function DELETE(
       details: { name: project.name },
     });
 
-    return NextResponse.json({ deleted: true, projectId: project.id });
+    return NextResponse.json({ deleted: true, projectId: project.id }, { headers: noStoreHeaders });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to delete project.';
     return NextResponse.json(
-      { error: msg.replace(/^(FORBIDDEN|NOT_FOUND):/, '').trim() },
-      { status: mapErrorStatus(msg) }
+      { error: redactSensitiveText(msg.replace(/^(FORBIDDEN|NOT_FOUND):/, '').trim(), { includePersonalData: true }) },
+      { status: mapErrorStatus(msg), headers: noStoreHeaders }
     );
   }
 }

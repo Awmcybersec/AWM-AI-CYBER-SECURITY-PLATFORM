@@ -5,6 +5,7 @@ import { getDb } from '@/lib/db';
 import { writeAuditLog } from '@/lib/platform/jobs';
 import { createSocIncident, refreshIncidentTimeline } from '@/lib/soc/incidents-and-response';
 import { toSafePublicError } from '@/lib/security/errors';
+import { redactSensitiveData, redactSensitiveText } from '@/lib/security/redaction';
 import {
   canAccessTenantResource,
   filterTenantRows,
@@ -31,6 +32,12 @@ const UpdateIncidentSchema = z.object({
   summary: z.string().max(2000).optional(),
 });
 
+function escapeMarkdown(raw: unknown): string {
+  return redactSensitiveText(String(raw ?? ''), { includePersonalData: true })
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/([\\`*_{}\[\]()#+.!|>~-])/g, '\\$1');
+}
+
 function formatIncidentMarkdown(inc: SocIncidentRecord): string {
   const hosts = JSON.parse(inc.affected_hosts_json || '[]') as string[];
   const users = JSON.parse(inc.affected_users_json || '[]') as string[];
@@ -41,21 +48,21 @@ function formatIncidentMarkdown(inc: SocIncidentRecord): string {
   const timeline = JSON.parse(inc.timeline_json || '[]') as SocTimelineEntry[];
 
   const lines = [
-    `# AWM SOC INCIDENT REPORT — ${inc.title}`,
-    `Incident ID: ${inc.id}`,
-    `Severity: ${inc.severity.toUpperCase()} | Priority: ${inc.priority.toUpperCase()} | Status: ${inc.status}`,
-    `Created By: ${inc.created_by} | Created At: ${inc.created_at}`,
-    `Assigned To: ${inc.assigned_to || 'Unassigned'}`,
+    `# AWM SOC INCIDENT REPORT — ${escapeMarkdown(inc.title)}`,
+    `Incident ID: ${escapeMarkdown(inc.id)}`,
+    `Severity: ${escapeMarkdown(inc.severity.toUpperCase())} | Priority: ${escapeMarkdown(inc.priority.toUpperCase())} | Status: ${escapeMarkdown(inc.status)}`,
+    `Created By: ${escapeMarkdown(inc.created_by)} | Created At: ${escapeMarkdown(inc.created_at)}`,
+    `Assigned To: ${escapeMarkdown(inc.assigned_to || 'Unassigned')}`,
     '',
     '## Executive Summary',
-    inc.summary,
+    escapeMarkdown(inc.summary),
     '',
     '## Blast Radius & MITRE ATT&CK Mapping',
-    `- Affected Hosts: ${hosts.join(', ') || 'None recorded'}`,
-    `- Affected Users: ${users.join(', ') || 'None recorded'}`,
-    `- MITRE ATT&CK Techniques: ${mitre.join(', ') || 'None tagged'}`,
+    `- Affected Hosts: ${hosts.map(escapeMarkdown).join(', ') || 'None recorded'}`,
+    `- Affected Users: ${users.map(escapeMarkdown).join(', ') || 'None recorded'}`,
+    `- MITRE ATT&CK Techniques: ${mitre.map(escapeMarkdown).join(', ') || 'None tagged'}`,
     `- Correlated SOC Alerts: ${alerts.length}`,
-    `- Cross-Linked Pentest Findings: ${findings.join(', ') || 'None'}`,
+    `- Cross-Linked Pentest Findings: ${findings.map(escapeMarkdown).join(', ') || 'None'}`,
     '',
     '## Chronological Attack & Investigation Timeline',
   ];
@@ -65,11 +72,11 @@ function formatIncidentMarkdown(inc: SocIncidentRecord): string {
   } else {
     for (const entry of timeline) {
       lines.push(
-        `- **${entry.timestamp}** [${entry.source.toUpperCase()} · ${entry.reference_id}] ${entry.title}${
-          entry.mitre_technique ? ` (${entry.mitre_technique})` : ''
+        `- **${escapeMarkdown(entry.timestamp)}** [${escapeMarkdown(entry.source.toUpperCase())} · ${escapeMarkdown(entry.reference_id)}] ${escapeMarkdown(entry.title)}${
+          entry.mitre_technique ? ` (${escapeMarkdown(entry.mitre_technique)})` : ''
         }`
       );
-      lines.push(`  - ${entry.detail}`);
+      lines.push(`  - ${escapeMarkdown(entry.detail)}`);
     }
   }
 
@@ -78,7 +85,7 @@ function formatIncidentMarkdown(inc: SocIncidentRecord): string {
   if (hashes.length === 0) {
     lines.push('No SHA-256 evidence hashes attached.');
   } else {
-    for (const h of hashes) lines.push(`- \`${h}\``);
+    for (const h of hashes) lines.push(`- \`${escapeMarkdown(h)}\``);
   }
 
   lines.push('');
@@ -98,7 +105,10 @@ export async function GET(req: NextRequest) {
   const format = searchParams.get('format') || 'json';
 
   if (id) {
-    const incident = db.prepare('SELECT * FROM soc_incidents WHERE id = ?').get(id) as SocIncidentRecord | undefined;
+    const rawIncident = db.prepare('SELECT * FROM soc_incidents WHERE id = ?').get(id) as SocIncidentRecord | undefined;
+    const incident = rawIncident
+      ? redactSensitiveData(rawIncident, { includePersonalData: true })
+      : undefined;
     if (!incident) {
       return NextResponse.json({ error: 'SOC incident not found' }, { status: 404 });
     }
@@ -115,17 +125,21 @@ export async function GET(req: NextRequest) {
         headers: {
           'Content-Type': 'text/markdown; charset=utf-8',
           'Content-Disposition': `attachment; filename="awm-soc-incident-${incident.id}.md"`,
+          'Cache-Control': 'no-store, private',
         },
       });
     }
-    return NextResponse.json({ incident });
+    return NextResponse.json({ incident }, { headers: { 'Cache-Control': 'no-store, private' } });
   }
 
   const rows = db
     .prepare('SELECT * FROM soc_incidents WHERE organization_id = ? ORDER BY updated_at DESC LIMIT 150')
     .all(scope.organizationId) as SocIncidentRecord[];
   const incidents = filterTenantRows(auth.ctx.user, rows).slice(0, 100);
-  return NextResponse.json({ incidents });
+  return NextResponse.json(
+    { incidents: redactSensitiveData(incidents, { includePersonalData: true }) },
+    { headers: { 'Cache-Control': 'no-store, private' } }
+  );
 }
 
 export async function POST(req: NextRequest) {
@@ -159,7 +173,10 @@ export async function POST(req: NextRequest) {
     }
     try {
       const incident = refreshIncidentTimeline(parsed.data.incidentId, scope.organizationId);
-      return NextResponse.json({ incident });
+      return NextResponse.json(
+        { incident: redactSensitiveData(incident, { includePersonalData: true }) },
+        { headers: { 'Cache-Control': 'no-store, private' } }
+      );
     } catch (err) {
       return NextResponse.json(
         { error: toSafePublicError(err, 'Failed to refresh incident timeline', 'soc_incident_error') },
@@ -196,7 +213,10 @@ export async function POST(req: NextRequest) {
       ipAddress: getClientIp(req),
     });
 
-    return NextResponse.json({ incident }, { status: 201 });
+    return NextResponse.json(
+      { incident: redactSensitiveData(incident, { includePersonalData: true }) },
+      { status: 201, headers: { 'Cache-Control': 'no-store, private' } }
+    );
   } catch (err) {
     return NextResponse.json(
       { error: toSafePublicError(err, 'Failed to create SOC incident', 'soc_incident_error') },

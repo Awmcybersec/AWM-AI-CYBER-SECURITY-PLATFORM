@@ -236,6 +236,52 @@ CMD ["node", "src/routes/users.js"]
 
     const crossTenantRes = await api(`/api/sse?projectId=${projectId}`, tenantBToken);
     assert.equal(crossTenantRes.status, 403, `Expected cross-tenant 403, got ${crossTenantRes.status}`);
+    const tenantBProjectRes = await api('/api/sse', tenantBToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'create_project',
+        name: 'Beta Private Snapshot',
+        sourceType: 'files',
+        files: [{ path: 'private.txt', content: 'TENANT_B_PRIVATE_SNAPSHOT_CANARY' }],
+        ownerConfirmedAuth: true,
+      }),
+    });
+    assert.equal(tenantBProjectRes.status, 201, tenantBProjectRes.text);
+    const tenantBProjectId = tenantBProjectRes.json.project.id;
+    const reportIsolationCanary = 'TENANT_A_REPORT_ISOLATION_CANARY';
+    const reportAsset = await api('/api/assets', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        name: reportIsolationCanary,
+        type: 'repo',
+        target_value: 'https://tenant-a-report.invalid/repository',
+        environment: 'local_fixture',
+        authorized_scope_patterns: 'tenant-a-report.invalid',
+        owner: 'SSE isolation acceptance test',
+      }),
+    });
+    assert.equal(reportAsset.status, 200, reportAsset.text);
+    const tenantAReport = await api('/api/reports?format=json', adminToken);
+    const tenantBReport = await api('/api/reports?format=json', tenantBToken);
+    assert.equal(tenantAReport.status, 200);
+    assert.equal(tenantBReport.status, 200, tenantBReport.text);
+    assert.match(tenantAReport.res.headers.get('cache-control') || '', /no-store/i);
+    assert.match(tenantBReport.res.headers.get('cache-control') || '', /no-store/i);
+    assert.ok(tenantAReport.text.includes(reportIsolationCanary));
+    assert.equal(tenantBReport.text.includes(reportIsolationCanary), false, 'Unified report leaked a Tenant A asset into Tenant B.');
+    const crossProjectVersionJson = await api(
+      `/api/sse/${tenantBProjectId}?versionId=${activeVersionId}`,
+      tenantBToken
+    );
+    assert.equal(crossProjectVersionJson.status, 404);
+    assert.match(crossProjectVersionJson.res.headers.get('cache-control') || '', /no-store/i);
+    assert.equal(crossProjectVersionJson.text.includes('hardcoded_docker_token_1234567890'), false);
+    const crossProjectVersionZip = await api(
+      `/api/sse/${tenantBProjectId}?download=zip&versionId=${activeVersionId}`,
+      tenantBToken
+    );
+    assert.equal(crossProjectVersionZip.status, 404);
+    assert.match(crossProjectVersionZip.res.headers.get('cache-control') || '', /no-store/i);
     console.log('[PASS] 4. Tech stack discovery & cross-tenant 403 isolation verified.');
 
     // 5. Run Full-Stack Assessment (Offline AI = UNAVAILABLE, Native + Bug + DB + Config + SCA + Container = REAL FINDINGS)

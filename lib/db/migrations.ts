@@ -2330,6 +2330,99 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_cp_ai_org ON cp_ai_investigations(organization_id, created_at);
     `,
   },
+  {
+    version: 15,
+    name: '015_passive_iot_ot_inventory_assessment',
+    sql: `
+      CREATE TABLE IF NOT EXISTS iot_ot_assets (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        department_id TEXT,
+        device_key TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        device_class TEXT NOT NULL CHECK(device_class IN ('iot', 'ot', 'network_appliance', 'building_system', 'medical_device', 'unknown')),
+        ip_address TEXT,
+        mac_address TEXT,
+        manufacturer TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        firmware_version TEXT NOT NULL DEFAULT '',
+        criticality TEXT NOT NULL CHECK(criticality IN ('low', 'medium', 'high', 'critical', 'unknown')) DEFAULT 'unknown',
+        protocols_json TEXT NOT NULL DEFAULT '[]',
+        source_type TEXT NOT NULL CHECK(source_type IN ('passive_sensor_export', 'readonly_management_export', 'cmdb_import', 'manual_inventory')),
+        first_seen_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        last_assessed_at TEXT NOT NULL,
+        last_scan_id TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, device_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS iot_ot_observations (
+        id TEXT PRIMARY KEY,
+        asset_id TEXT NOT NULL,
+        organization_id TEXT NOT NULL,
+        department_id TEXT,
+        scan_id TEXT NOT NULL,
+        source_type TEXT NOT NULL CHECK(source_type IN ('passive_sensor_export', 'readonly_management_export', 'cmdb_import', 'manual_inventory')),
+        observed_at TEXT NOT NULL,
+        assessment_json TEXT NOT NULL,
+        evidence_id TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY(asset_id) REFERENCES iot_ot_assets(id) ON DELETE CASCADE,
+        FOREIGN KEY(scan_id) REFERENCES scan_jobs(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_iot_ot_assets_org_seen ON iot_ot_assets(organization_id, department_id, last_seen_at);
+      CREATE INDEX IF NOT EXISTS idx_iot_ot_observations_asset ON iot_ot_observations(asset_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_iot_ot_observations_org ON iot_ot_observations(organization_id, department_id, created_at);
+
+      UPDATE organizations
+      SET enabled_modules_json = CASE
+        WHEN trim(enabled_modules_json) = '[]' THEN '["iot_ot"]'
+        WHEN NOT EXISTS (
+          SELECT 1 FROM json_each(organizations.enabled_modules_json) WHERE value = 'iot_ot'
+        ) THEN json_insert(organizations.enabled_modules_json, '$[#]', 'iot_ot')
+        ELSE enabled_modules_json
+      END
+      WHERE json_valid(enabled_modules_json) AND json_type(enabled_modules_json) = 'array';
+    `,
+  },
+  {
+    version: 16,
+    name: '016_encrypted_backup_catalog',
+    sql: `
+      CREATE TABLE IF NOT EXISTS backup_artifacts (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        department_id TEXT,
+        sha256 TEXT NOT NULL,
+        key_version INTEGER NOT NULL,
+        artifact_size INTEGER NOT NULL,
+        plaintext_size INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK(status IN (
+          'EXPORTED',
+          'VERIFIED',
+          'VERIFICATION_FAILED',
+          'EXPIRED',
+          'DELETED'
+        )),
+        created_by TEXT NOT NULL,
+        expires_at TEXT,
+        source TEXT NOT NULL DEFAULT 'admin_api',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_backup_artifacts_org_created
+        ON backup_artifacts(organization_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_backup_artifacts_expiry
+        ON backup_artifacts(expires_at, status);
+    `,
+  },
 ];
 
 

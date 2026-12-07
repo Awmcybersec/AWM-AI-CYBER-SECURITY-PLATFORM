@@ -350,6 +350,12 @@ export function validateExecutionScope(params: {
     asset = db.prepare('SELECT * FROM assets WHERE id = ?').get(assetId) as
       | (AssetRecord & { organization_id?: string | null })
       | undefined;
+    if (!asset) {
+      return {
+        allowed: false,
+        reason: `Asset "${assetId}" was not found in the AWM Asset Registry.`,
+      };
+    }
     if (asset && organizationId && (asset.organization_id || 'org-legacy-unassigned') !== organizationId) {
       return {
         allowed: false,

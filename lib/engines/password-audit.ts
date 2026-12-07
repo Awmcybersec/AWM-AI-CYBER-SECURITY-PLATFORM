@@ -4,14 +4,23 @@ import {
   completeScanJob,
   createScanJob,
   failScanJob,
+  registerScanAbortController,
   recordEvidence,
   recordFinding,
   updateEngineHealth,
+  unregisterScanAbortController,
 } from '@/lib/platform/jobs';
 import { getEngagementById, validateEngagementTarget } from '@/lib/intelligence/assets-and-paths';
 import { resolveWorkspaceFilePath } from '@/lib/runtime/local-executor';
 import { runStructuredToolAndWait } from '@/lib/runtime/manager';
 import { validateExecutionScope } from '@/lib/security/scope';
+
+const REDACTED_HASH_INPUT = '[REDACTED HASH]';
+const MAX_HASHES_PER_AUDIT = 50;
+const MAX_HASH_LENGTH = 16 * 1024;
+const MAX_POLICY_CANDIDATE_LENGTH = 4096;
+const MAX_WORDLIST_ENTRIES = 200;
+const MAX_WORD_LENGTH = 1024;
 
 export interface HashClassification {
   inputPreview: string;
@@ -33,7 +42,7 @@ export interface PasswordStrengthReport {
 
 export function classifyHashFormat(rawHash: string): HashClassification {
   const h = rawHash.trim();
-  const preview = h.length > 24 ? `${h.slice(0, 12)}...${h.slice(-6)}` : `${h.slice(0, 6)}...`;
+  const preview = REDACTED_HASH_INPUT;
 
   if (/^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(h)) {
     return {
@@ -217,6 +226,30 @@ export function analyzePasswordPolicyStrength(candidate: string): PasswordStreng
   return { length, entropyBits, charClasses, weaknesses, grade };
 }
 
+function removeSensitiveTemporaryFiles(paths: string[]) {
+  const failedRemovals: string[] = [];
+  for (const filePath of paths) {
+    try {
+      fs.rmSync(filePath, { force: true });
+    } catch {
+      failedRemovals.push(filePath);
+    }
+  }
+  if (failedRemovals.length > 0) {
+    throw new Error(`Could not remove ${failedRemovals.length} sensitive password-audit temporary file(s).`);
+  }
+}
+
+function writeSensitiveTemporaryFile(filePath: string, content: string, cleanupPaths: string[]) {
+  const fileDescriptor = fs.openSync(filePath, 'wx', 0o600);
+  cleanupPaths.push(filePath);
+  try {
+    fs.writeFileSync(fileDescriptor, content, 'utf8');
+  } finally {
+    fs.closeSync(fileDescriptor);
+  }
+}
+
 export async function runPasswordAudit(params: {
   action: 'identify_and_policy' | 'verify_wordlist' | 'runtime_crack';
   engagementId?: string;
@@ -239,15 +272,43 @@ export async function runPasswordAudit(params: {
     getEngagementById(null, effOrgId)?.id ||
     (effOrgId === 'org-default-enterprise' ? 'engagement-local-lab' : undefined);
   const workspaceKey = resolvedEngagementId || `org-${effOrgId}`;
+  const requestedTool = params.tool || 'john';
+
+  if ((params.hashes || []).length > MAX_HASHES_PER_AUDIT) {
+    throw new Error(`Password audit accepts at most ${MAX_HASHES_PER_AUDIT} hashes per request.`);
+  }
+  const hashes = (params.hashes || []).map((rawHash) => {
+    const hash = rawHash.trim();
+    if (Buffer.byteLength(hash, 'utf8') > MAX_HASH_LENGTH) {
+      throw new Error(`Each password hash must be ${MAX_HASH_LENGTH} bytes or fewer.`);
+    }
+    return hash;
+  }).filter(Boolean);
+  if (params.policyCandidate !== undefined && params.policyCandidate.length > MAX_POLICY_CANDIDATE_LENGTH) {
+    throw new Error(`Password policy candidates must be ${MAX_POLICY_CANDIDATE_LENGTH} characters or fewer.`);
+  }
+  if ((params.wordlist || []).length > MAX_WORDLIST_ENTRIES) {
+    throw new Error(`Password audit accepts at most ${MAX_WORDLIST_ENTRIES} wordlist entries.`);
+  }
+  if ((params.wordlist || []).some((word) => word.length > MAX_WORD_LENGTH)) {
+    throw new Error(`Each wordlist entry must be ${MAX_WORD_LENGTH} characters or fewer.`);
+  }
+  if (params.action !== 'identify_and_policy' && hashes.length === 0) {
+    throw new Error('Provide at least one hash for an authorized password audit action.');
+  }
+  if (params.action === 'runtime_crack' && requestedTool === 'hashcat') {
+    throw new Error('Hashcat runtime auditing is not implemented; the configured adapter only performs a version check.');
+  }
 
   if (params.engagementId) {
     const engCheck = validateEngagementTarget(params.engagementId, 'offline-audit', effOrgId);
     if (!engCheck.allowed) throw new Error(engCheck.reason);
   }
 
-  const hashes = (params.hashes || []).map((h) => h.trim()).filter(Boolean).slice(0, 50);
-
   if (params.action === 'identify_and_policy') {
+    if (hashes.length === 0 && params.policyCandidate === undefined) {
+      throw new Error('Provide at least one hash or a password policy candidate to audit.');
+    }
     const classifications = hashes.map(classifyHashFormat);
     const policyReport = params.policyCandidate !== undefined ? analyzePasswordPolicyStrength(params.policyCandidate) : null;
 
@@ -325,7 +386,10 @@ export async function runPasswordAudit(params: {
   }
 
   if (params.action === 'verify_wordlist') {
-    const words = (params.wordlist || []).map((w) => w.trim()).filter(Boolean).slice(0, 100);
+    if ((params.wordlist || []).length > 100) {
+      throw new Error('Controlled wordlist verification accepts at most 100 candidates.');
+    }
+    const words = (params.wordlist || []).map((w) => w.trim()).filter(Boolean);
     if (hashes.length === 0 || words.length === 0) {
       throw new Error('Provide at least one hash and wordlist candidate for controlled verification.');
     }
@@ -345,9 +409,13 @@ export async function runPasswordAudit(params: {
     });
 
     const matches: Array<{ hashPreview: string; algorithm: string; matchedLength: number; maskedMatch: string }> = [];
+    const controller = registerScanAbortController(scanId);
+    try {
     for (const h of hashes) {
+      if (controller.signal.aborted) throw new Error('Password audit cancelled or timed out.');
       const lower = h.toLowerCase();
       for (const word of words) {
+        if (controller.signal.aborted) throw new Error('Password audit cancelled or timed out.');
         let matchedAlgo: string | null = null;
         if (/^[a-f0-9]{32}$/.test(lower) && crypto.createHash('md5').update(word).digest('hex') === lower) {
           matchedAlgo = 'MD5';
@@ -358,10 +426,10 @@ export async function runPasswordAudit(params: {
         }
         if (matchedAlgo) {
           matches.push({
-            hashPreview: `${lower.slice(0, 10)}...`,
+            hashPreview: REDACTED_HASH_INPUT,
             algorithm: matchedAlgo,
             matchedLength: word.length,
-            maskedMatch: `${word.slice(0, 1)}${'*'.repeat(Math.max(2, word.length - 1))}`,
+            maskedMatch: '[REDACTED]',
           });
           break;
         }
@@ -393,7 +461,7 @@ export async function runPasswordAudit(params: {
         category: 'Weak Credential',
         severity: 'critical',
         confidence: 'confirmed',
-        affectedComponent: `Digest ${m.hashPreview}`,
+        affectedComponent: 'Authorized password hash sample [REDACTED]',
         detectionMethod: 'AWM Authorized Offline Hash Verification',
         evidenceId: evId,
         verificationInstructions: `Digest ${m.hashPreview} verified against authorized test wordlist (masked ${m.maskedMatch}).`,
@@ -401,6 +469,7 @@ export async function runPasswordAudit(params: {
       });
     }
 
+    unregisterScanAbortController(scanId);
     completeScanJob(scanId);
     return {
       scanId,
@@ -409,10 +478,19 @@ export async function runPasswordAudit(params: {
       matches,
       runtimeOutput: null,
     };
+    } catch (error) {
+      failScanJob(scanId, error instanceof Error ? error.message : 'Password audit cancelled or failed.');
+      throw error;
+    } finally {
+      unregisterScanAbortController(scanId);
+    }
   }
 
   // Runtime execution using real Hashcat or John binary on selected runtime
-  const tool = params.tool || 'john';
+  if (requestedTool !== 'john') {
+    throw new Error('The selected password audit runtime is not supported.');
+  }
+  const tool = requestedTool;
   const runtimeId = params.runtimeId || 'auto';
   const scanId = createScanJob({
     assetId: scope.asset?.id,
@@ -430,77 +508,48 @@ export async function runPasswordAudit(params: {
 
   const cleanupFiles: string[] = [];
   try {
-    let execRec;
-    if (tool === 'john' && hashes.length > 0) {
-      const hashFile = resolveWorkspaceFilePath(workspaceKey, `.awm-john-hashes-${scanId.slice(0, 8)}.txt`);
-      const wlFile = resolveWorkspaceFilePath(workspaceKey, `.awm-john-wl-${scanId.slice(0, 8)}.txt`);
-      const potFile = resolveWorkspaceFilePath(workspaceKey, `.awm-john-pot-${scanId.slice(0, 8)}.pot`);
-      cleanupFiles.push(hashFile, wlFile, potFile);
+    const hashFile = resolveWorkspaceFilePath(workspaceKey, `.awm-john-hashes-${scanId.slice(0, 8)}.txt`);
+    const wlFile = resolveWorkspaceFilePath(workspaceKey, `.awm-john-wl-${scanId.slice(0, 8)}.txt`);
+    const potFile = resolveWorkspaceFilePath(workspaceKey, `.awm-john-pot-${scanId.slice(0, 8)}.pot`);
 
-      const words = (params.wordlist || []).map((w) => w.trim()).filter(Boolean).slice(0, 200);
-      const effectiveWords = words.length > 0 ? words : ['password', 'admin123', 'letmein', 'qwerty', 'awm-test'];
-      fs.writeFileSync(hashFile, hashes.join('\n') + '\n', 'utf8');
-      fs.writeFileSync(wlFile, effectiveWords.join('\n') + '\n', 'utf8');
+    const words = (params.wordlist || []).map((w) => w.trim()).filter(Boolean);
+    const effectiveWords = words.length > 0 ? words : ['password', 'admin123', 'letmein', 'qwerty', 'awm-test'];
+    writeSensitiveTemporaryFile(hashFile, `${hashes.join('\n')}\n`, cleanupFiles);
+    writeSensitiveTemporaryFile(wlFile, `${effectiveWords.join('\n')}\n`, cleanupFiles);
+    writeSensitiveTemporaryFile(potFile, '', cleanupFiles);
 
-      const classified = classifyHashFormat(hashes[0]);
-      const johnFormat =
-        classified.johnFormat === 'Raw-MD5 / NT'
-          ? 'Raw-MD5'
-          : classified.johnFormat && !classified.johnFormat.includes(' ')
-            ? classified.johnFormat
-            : null;
+    const classified = classifyHashFormat(hashes[0]);
+    const johnFormat =
+      classified.johnFormat === 'Raw-MD5 / NT'
+        ? 'Raw-MD5'
+        : classified.johnFormat && !classified.johnFormat.includes(' ')
+          ? classified.johnFormat
+          : null;
 
-      const args = [
-        ...(johnFormat ? [`--format=${johnFormat}`] : []),
-        `--pot=${potFile}`,
-        `--wordlist=${wlFile}`,
-        hashFile,
-      ];
-      execRec = await runStructuredToolAndWait({
-        engagementId: workspaceKey,
-        organizationId: effOrgId,
-        departmentId: effDeptId,
-        runtimeId,
-        userEmail: params.startedBy,
-        binary: 'john',
-        args,
-        timeoutMs: 60_000,
-      });
+    const args = [
+      ...(johnFormat ? [`--format=${johnFormat}`] : []),
+      `--pot=${potFile}`,
+      `--wordlist=${wlFile}`,
+      hashFile,
+    ];
+    const execRec = await runStructuredToolAndWait({
+      engagementId: workspaceKey,
+      organizationId: effOrgId,
+      departmentId: effDeptId,
+      runtimeId,
+      userEmail: params.startedBy,
+      binary: 'john',
+      args,
+      timeoutMs: 60_000,
+    });
 
-      const showRec = await runStructuredToolAndWait({
-        engagementId: workspaceKey,
-        organizationId: effOrgId,
-        departmentId: effDeptId,
-        runtimeId,
-        userEmail: params.startedBy,
-        binary: 'john',
-        args: [...(johnFormat ? [`--format=${johnFormat}`] : []), `--pot=${potFile}`, '--show', hashFile],
-        timeoutMs: 20_000,
-      });
-      if (showRec.stdout_log.trim()) {
-        execRec = {
-          ...execRec,
-          stdout_log: `${execRec.stdout_log}\n--- john --show ---\n${showRec.stdout_log}`.trim(),
-        };
-      }
-    } else {
-      const args = tool === 'hashcat' ? ['--version'] : ['--list=build-info'];
-      execRec = await runStructuredToolAndWait({
-        engagementId: workspaceKey,
-        organizationId: effOrgId,
-        departmentId: effDeptId,
-        runtimeId,
-        userEmail: params.startedBy,
-        binary: tool,
-        args,
-        timeoutMs: 60_000,
-      });
+    if (execRec.status !== 'completed') {
+      throw new Error(`${tool} runtime execution failed with exit code ${execRec.exit_code}.`);
     }
 
-    if (execRec.status === 'failed' && execRec.exit_code !== 0) {
-      throw new Error(execRec.stderr_log || execRec.stdout_log || `${tool} exited with code ${execRec.exit_code}`);
-    }
-
+    removeSensitiveTemporaryFiles(cleanupFiles);
+    cleanupFiles.length = 0;
+    const runtimeSummary = `${tool} completed with exit code ${execRec.exit_code}; raw output suppressed because it may contain credential material.`;
     recordEvidence({
       scanId,
       assetId: scope.asset?.id,
@@ -510,8 +559,8 @@ export async function runPasswordAudit(params: {
       engineId: 'password_audit',
       evidenceType: `${tool}_runtime`,
       title: `${tool} Runtime Execution (${runtimeId})`,
-      content: { pid: execRec.pid, exitCode: execRec.exit_code, stdout: execRec.stdout_log },
-      rawExcerpt: execRec.stdout_log || execRec.stderr_log,
+      content: { pid: execRec.pid, exitCode: execRec.exit_code, runtimeId, outputRedacted: true },
+      rawExcerpt: runtimeSummary,
     });
 
     completeScanJob(scanId);
@@ -523,8 +572,8 @@ export async function runPasswordAudit(params: {
       runtimeOutput: {
         pid: execRec.pid,
         exitCode: execRec.exit_code,
-        stdout: execRec.stdout_log,
-        stderr: execRec.stderr_log,
+        stdout: runtimeSummary,
+        stderr: '',
         runtimeId: execRec.runtime_id,
       },
     };
@@ -532,12 +581,6 @@ export async function runPasswordAudit(params: {
     failScanJob(scanId, err instanceof Error ? err.message : 'Password audit runtime execution failed');
     throw err;
   } finally {
-    for (const f of cleanupFiles) {
-      try {
-        fs.rmSync(f, { force: true });
-      } catch {
-        // ignore
-      }
-    }
+    if (cleanupFiles.length > 0) removeSensitiveTemporaryFiles(cleanupFiles);
   }
 }

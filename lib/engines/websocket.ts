@@ -135,6 +135,9 @@ export async function runWebSocketSecurityAssessment(params: {
   unauthenticatedHandshake: HandshakeAttemptResult;
   cswshVulnerable: boolean;
 }> {
+  if (!/^wss?:\/\//i.test(params.wsUrl)) {
+    throw new Error('WebSocket URL must use ws:// or wss://.');
+  }
   const effOrgId = params.organizationId || 'org-default-enterprise';
   const effDeptId = params.departmentId ?? null;
 

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getClientIp, requireAuth } from '@/lib/auth';
 import { getDb } from '@/lib/db';
 import { writeAuditLog } from '@/lib/platform/jobs';
+import { redactSensitiveData } from '@/lib/security/redaction';
 import { canAccessTenantResource, filterTenantRows, getTenantScope } from '@/lib/tenant/rbac';
 
 const PatchFindingSchema = z.object({
@@ -26,6 +27,8 @@ export async function GET(req: NextRequest) {
     SELECT f.*, e.raw_excerpt as evidence_excerpt, e.evidence_type
     FROM findings f
     LEFT JOIN evidence e ON e.id = f.evidence_id
+      AND e.organization_id = f.organization_id
+      AND (e.department_id = f.department_id OR (e.department_id IS NULL AND f.department_id IS NULL))
     WHERE f.organization_id = ?
   `;
   const args: string[] = [organizationId];
@@ -45,8 +48,10 @@ export async function GET(req: NextRequest) {
 
   query += ' ORDER BY f.created_at DESC LIMIT 250';
   const rows = db.prepare(query).all(...args) as Array<{ organization_id?: string | null; department_id?: string | null }>;
-  const findings = filterTenantRows(auth.ctx.user, rows).slice(0, 200);
-  return NextResponse.json({ findings });
+  const findings = redactSensitiveData(filterTenantRows(auth.ctx.user, rows).slice(0, 200), {
+    includePersonalData: true,
+  });
+  return NextResponse.json({ findings }, { headers: { 'Cache-Control': 'no-store, private' } });
 }
 
 export async function PATCH(req: NextRequest) {
@@ -104,5 +109,8 @@ export async function PATCH(req: NextRequest) {
   });
 
   const finding = db.prepare('SELECT * FROM findings WHERE id = ?').get(parsed.data.id);
-  return NextResponse.json({ finding });
+  return NextResponse.json(
+    { finding: redactSensitiveData(finding, { includePersonalData: true }) },
+    { headers: { 'Cache-Control': 'no-store, private' } }
+  );
 }

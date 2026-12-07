@@ -280,6 +280,7 @@ export const DEFAULT_MODULES_BY_CATEGORY: Record<AccountCategory, string[]> = {
     'sca',
     'secrets',
     'mobile',
+    'iot_ot',
     'findings',
     'kali_desktop',
     'telecom_geo',
@@ -301,6 +302,7 @@ export const DEFAULT_MODULES_BY_CATEGORY: Record<AccountCategory, string[]> = {
     'container',
     'cloud_iac',
     'mobile',
+    'iot_ot',
     'findings',
     'kali_desktop',
     'telecom_geo',
@@ -321,6 +323,7 @@ export const DEFAULT_MODULES_BY_CATEGORY: Record<AccountCategory, string[]> = {
     'sca',
     'secrets',
     'mobile',
+    'iot_ot',
     'findings',
     'kali_desktop',
     'telecom_geo',
@@ -1542,32 +1545,29 @@ export function checkEngineResourceAccess(
     const asset = db
       .prepare('SELECT organization_id, department_id FROM assets WHERE id = ?')
       .get(params.assetId) as { organization_id: string; department_id: string | null } | undefined;
-    if (asset) {
-      const access = canAccessTenantResource(user, asset);
-      if (!access.allowed) return access;
-    }
+    if (!asset) return { allowed: false, reason: 'Asset was not found in the AWM Asset Registry.' };
+    const access = canAccessTenantResource(user, asset);
+    if (!access.allowed) return access;
   }
   if (params.engagementId) {
     const eng = db
       .prepare('SELECT organization_id, department_id FROM engagements WHERE id = ?')
       .get(params.engagementId) as { organization_id: string; department_id: string | null } | undefined;
-    if (eng) {
-      const access = canAccessTenantResource(user, eng);
-      if (!access.allowed) return access;
-    }
+    if (!eng) return { allowed: false, reason: 'Engagement was not found in the AWM engagement registry.' };
+    const access = canAccessTenantResource(user, eng);
+    if (!access.allowed) return access;
   }
   if (params.runtimeId && params.runtimeId !== 'auto' && params.runtimeId !== 'native_awm') {
     const runtime = db
       .prepare('SELECT organization_id FROM execution_runtimes WHERE id = ?')
       .get(params.runtimeId) as { organization_id: string } | undefined;
-    if (runtime) {
-      const access = canAccessTenantResource(
-        user,
-        { organization_id: runtime.organization_id || 'org-legacy-unassigned' },
-        { allowPlatformBaseline: true }
-      );
-      if (!access.allowed) return access;
-    }
+    if (!runtime) return { allowed: false, reason: 'Execution runtime was not found.' };
+    const access = canAccessTenantResource(
+      user,
+      { organization_id: runtime.organization_id || 'org-legacy-unassigned' },
+      { allowPlatformBaseline: true }
+    );
+    if (!access.allowed) return access;
   }
   return { allowed: true };
 }

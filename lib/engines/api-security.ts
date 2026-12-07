@@ -31,6 +31,12 @@ export async function runApiSecurityAssessment(params: {
   graphqlIntrospectionEnabled: boolean;
   findingsCreated: number;
 }> {
+  if (!params.baseUrl || !/^https?:\/\//i.test(params.baseUrl)) {
+    throw new Error('API Security baseUrl must be an absolute HTTP or HTTPS URL.');
+  }
+  if (Buffer.byteLength(params.openApiSpecText || '', 'utf8') > 1024 * 1024) {
+    throw new Error('API Security OpenAPI document exceeds the 1MB limit.');
+  }
   const scope = validateExecutionScope({
     target: params.baseUrl,
     engineId: 'api_security',

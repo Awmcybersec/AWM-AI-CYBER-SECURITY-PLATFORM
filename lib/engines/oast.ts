@@ -1,10 +1,14 @@
 import crypto from 'node:crypto';
 import { getDb } from '@/lib/db';
+import { redactSensitiveData, redactSensitiveText, redactSensitiveUrl } from '@/lib/security/redaction';
 import {
   completeScanJob,
   createScanJob,
+  failScanJob,
+  registerScanAbortController,
   recordEvidence,
   updateEngineHealth,
+  unregisterScanAbortController,
 } from '@/lib/platform/jobs';
 
 export function createOastToken(params: {
@@ -82,9 +86,9 @@ export function recordOastCallback(params: {
     tokenRow.department_id ?? null,
     params.sourceIp,
     params.method,
-    params.path,
-    JSON.stringify(params.headers),
-    params.body.slice(0, 8192),
+    redactSensitiveUrl(params.path, { includePersonalData: true }),
+    JSON.stringify(redactSensitiveData(params.headers, { includePersonalData: true })),
+    redactSensitiveText(params.body, { includePersonalData: true }).slice(0, 8192),
     now
   );
 
@@ -119,34 +123,44 @@ export async function runOastSelfTest(params: {
   });
 
   const callbackUrl = `${params.baseOrigin}${issued.httpCallbackPath}`;
-  const res = await fetch(callbackUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-AWM-OAST-Test': 'self-verify' },
-    body: JSON.stringify({ probe: 'awm-oast-verification', timestamp: new Date().toISOString() }),
-  });
+  const controller = registerScanAbortController(scanId);
+  let interactions: unknown[] = [];
+  try {
+    const res = await fetch(callbackUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-AWM-OAST-Test': 'self-verify' },
+      body: JSON.stringify({ probe: 'awm-oast-verification', timestamp: new Date().toISOString() }),
+      signal: controller.signal,
+    });
 
-  const db = getDb();
-  const interactions = db
-    .prepare('SELECT * FROM oast_callbacks WHERE token = ? AND organization_id = ? ORDER BY recorded_at DESC')
-    .all(issued.token, organizationId);
+    const db = getDb();
+    interactions = db
+      .prepare('SELECT * FROM oast_callbacks WHERE token = ? AND organization_id = ? ORDER BY recorded_at DESC')
+      .all(issued.token, organizationId);
 
-  recordEvidence({
-    scanId,
-    engineId: 'oast',
-    organizationId,
-    departmentId,
-    evidenceType: 'oast_callback_verification',
-    title: `OAST HTTP Callback Self-Test (${interactions.length} recorded)`,
-    content: { token: issued.token, callbackUrl, httpStatus: res.status, interactions },
-    rawExcerpt: `Issued ${issued.token} -> POST ${callbackUrl} returned ${res.status}, recorded ${interactions.length} correlated interaction(s).`,
-  });
+    recordEvidence({
+      scanId,
+      engineId: 'oast',
+      organizationId,
+      departmentId,
+      evidenceType: 'oast_callback_verification',
+      title: `OAST HTTP Callback Self-Test (${interactions.length} recorded)`,
+      content: { token: issued.token, callbackUrl, httpStatus: res.status, interactions },
+      rawExcerpt: `Issued ${issued.token} -> POST ${callbackUrl} returned ${res.status}, recorded ${interactions.length} correlated interaction(s).`,
+    });
 
-  completeScanJob(scanId);
-  updateEngineHealth({
-    engineId: 'oast',
-    status: interactions.length > 0 ? 'OPERATIONAL' : 'DEGRADED',
-    lastTestStatus: `HTTP callback verified (${interactions.length} correlated interaction)`,
-  });
+    completeScanJob(scanId);
+    updateEngineHealth({
+      engineId: 'oast',
+      status: interactions.length > 0 ? 'OPERATIONAL' : 'DEGRADED',
+      lastTestStatus: `HTTP callback verified (${interactions.length} correlated interaction)`,
+    });
+  } catch (error) {
+    failScanJob(scanId, error instanceof Error ? error.message : 'OAST callback self-test failed');
+    throw error;
+  } finally {
+    unregisterScanAbortController(scanId);
+  }
 
   return { scanId, token: issued.token, callbackUrl, verified: interactions.length > 0, interactions };
 }

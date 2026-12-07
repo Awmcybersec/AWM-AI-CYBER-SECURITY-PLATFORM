@@ -9,6 +9,10 @@ const OPENAPI_SPEC = {
   },
   servers: [{ url: 'http://127.0.0.1:3000/api/fixtures/api' }],
   paths: {
+    '/cp-connector': {
+      get: { summary: 'Controlled connector health fixture' },
+      post: { summary: 'Controlled connector execution-acknowledgment fixture' },
+    },
     '/users': {
       get: {
         summary: 'List lab users',
@@ -40,6 +44,10 @@ export async function GET(
 
   if (joined === 'openapi.json') {
     return NextResponse.json(OPENAPI_SPEC);
+  }
+
+  if (joined === 'cp-connector' || joined === 'cp-connector-unconfirmed') {
+    return NextResponse.json({ ok: true, fixture: 'controlled-cp-connector' });
   }
 
   if (joined === 'users') {
@@ -98,6 +106,19 @@ export async function POST(
 ) {
   const { slug } = await context.params;
   const joined = slug.join('/');
+
+  if (joined === 'cp-connector' || joined === 'cp-connector-unconfirmed') {
+    const body = await req.json().catch(() => ({}));
+    if (joined === 'cp-connector-unconfirmed') {
+      return NextResponse.json({ ok: true });
+    }
+    return NextResponse.json({
+      actionId: body?.actionId,
+      actionType: body?.actionType,
+      status: 'executed',
+      fixture: 'controlled-cp-connector',
+    });
+  }
 
   if (joined === 'graphql') {
     const body = await req.json().catch(() => ({}));

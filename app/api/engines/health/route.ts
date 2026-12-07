@@ -11,6 +11,31 @@ import { updateEngineHealth } from '@/lib/platform/jobs';
 import { probeLocalInstalledTools } from '@/lib/runtime/local-executor';
 import type { EngineId } from '@/lib/types';
 
+const ENGINE_IDS: EngineId[] = [
+  'web_studio',
+  'dast',
+  'network',
+  'fuzzing',
+  'sqli',
+  'templates',
+  'recon',
+  'dns_tls',
+  'api_security',
+  'auth_access',
+  'jwt',
+  'sast',
+  'sca',
+  'secrets',
+  'container',
+  'cloud_iac',
+  'mobile',
+  'iot_ot',
+  'websocket',
+  'oast',
+  'exploitation',
+  'password_audit',
+];
+
 export async function GET(req: NextRequest) {
   const auth = requireAuth(req, 'viewer');
   if (auth.errorResponse) return auth.errorResponse;
@@ -18,7 +43,10 @@ export async function GET(req: NextRequest) {
   const db = getDb();
   const engines = db.prepare('SELECT * FROM engine_health ORDER BY category ASC, name ASC').all();
   const tools = await probeLocalInstalledTools();
-  return NextResponse.json({ engines, tools });
+  return NextResponse.json(
+    { engines, tools, registeredEngineCount: ENGINE_IDS.length },
+    { headers: { 'Cache-Control': 'no-store, private', 'X-Content-Type-Options': 'nosniff' } }
+  );
 }
 
 export async function POST(req: NextRequest) {
@@ -28,7 +56,16 @@ export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => ({}));
   const engineId = String(body?.engineId || '') as EngineId;
   if (!engineId) {
-    return NextResponse.json({ error: 'engineId is required' }, { status: 400 });
+    return NextResponse.json(
+      { error: 'engineId is required' },
+      { status: 400, headers: { 'Cache-Control': 'no-store, private' } }
+    );
+  }
+  if (!ENGINE_IDS.includes(engineId)) {
+    return NextResponse.json(
+      { error: 'Unknown engineId. Self-check is limited to the 22 registered engines.' },
+      { status: 400, headers: { 'Cache-Control': 'no-store, private' } }
+    );
   }
 
   const tools = await probeLocalInstalledTools();

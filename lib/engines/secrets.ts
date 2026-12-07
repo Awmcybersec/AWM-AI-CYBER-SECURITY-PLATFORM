@@ -2,9 +2,12 @@ import {
   completeScanJob,
   createScanJob,
   failScanJob,
+  isScanCancelled,
   recordEvidence,
   recordFinding,
+  registerScanAbortController,
   updateEngineHealth,
+  unregisterScanAbortController,
 } from '@/lib/platform/jobs';
 import { compileSafeRegex } from '@/lib/security/regex';
 import type { Severity } from '@/lib/types';
@@ -134,8 +137,12 @@ export function runSecretsScan(params: {
 
   try {
     const matches: SecretMatch[] = [];
+    const controller = registerScanAbortController(scanId);
 
     for (const file of params.files) {
+      if (controller.signal.aborted || isScanCancelled(scanId)) {
+        throw new Error('Secrets analysis cancelled or timed out.');
+      }
       const lines = file.content.split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
@@ -213,6 +220,7 @@ export function runSecretsScan(params: {
       }
     }
 
+    unregisterScanAbortController(scanId);
     completeScanJob(scanId);
     updateEngineHealth({
       engineId: 'secrets',
@@ -223,6 +231,7 @@ export function runSecretsScan(params: {
     return { scanId, matches };
   } catch (err) {
     failScanJob(scanId, err instanceof Error ? err.message : 'Secrets scan failed');
+    unregisterScanAbortController(scanId);
     throw err;
   }
 }

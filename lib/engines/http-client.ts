@@ -5,6 +5,11 @@ import {
   validateResolvedAddressSafety,
   validateUrlSafety,
 } from '@/lib/security/scope';
+import {
+  redactSensitiveHeaders,
+  redactSensitiveText,
+  redactSensitiveUrl,
+} from '@/lib/security/redaction';
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MB stream buffer cap
 
@@ -198,6 +203,8 @@ export async function executeAndRecordHttp(params: {
           : resolvedOrgId === 'org-default-enterprise'
             ? 'engagement-local-lab'
             : null;
+      const storedUrl = redactSensitiveUrl(params.url);
+      const storedParsedUrl = new URL(storedUrl);
 
       db.prepare(`
         INSERT INTO http_history (
@@ -215,15 +222,15 @@ export async function executeAndRecordHttp(params: {
         deptId,
         params.source ?? (params.scanId ? 'scanner' : 'engine'),
         method,
-        params.url,
+        storedUrl,
         safety.parsed.host,
-        safety.parsed.pathname + safety.parsed.search,
+        storedParsedUrl.pathname + storedParsedUrl.search,
         res.status,
         contentType,
-        JSON.stringify(reqHeaders),
-        (params.body || '').slice(0, 32768),
-        JSON.stringify(responseHeaders),
-        responseBody.slice(0, 65536),
+        JSON.stringify(redactSensitiveHeaders(reqHeaders)),
+        redactSensitiveText(params.body || '').slice(0, 32768),
+        JSON.stringify(redactSensitiveHeaders(responseHeaders)),
+        redactSensitiveText(responseBody).slice(0, 65536),
         durationMs,
         totalBytes,
         params.isIntercepted ? 1 : 0,

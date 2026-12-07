@@ -3,9 +3,12 @@ import {
   completeScanJob,
   createScanJob,
   failScanJob,
+  isScanCancelled,
   recordEvidence,
   recordFinding,
+  registerScanAbortController,
   updateEngineHealth,
+  unregisterScanAbortController,
 } from '@/lib/platform/jobs';
 import type { Severity } from '@/lib/types';
 
@@ -63,6 +66,7 @@ export function runContainerSecurityAnalysis(params: {
   });
 
   try {
+    const controller = registerScanAbortController(scanId);
     const lines = params.dockerfileContent.split(/\r?\n/);
     const issues: ContainerIssue[] = [];
     const baseImages: string[] = [];
@@ -71,6 +75,9 @@ export function runContainerSecurityAnalysis(params: {
     let hasHealthcheck = false;
 
     for (let i = 0; i < lines.length; i++) {
+      if (controller.signal.aborted || isScanCancelled(scanId)) {
+        throw new Error('Container analysis cancelled or timed out.');
+      }
       const raw = lines[i].trim();
       if (!raw || raw.startsWith('#')) continue;
       const lineNum = i + 1;
@@ -246,6 +253,7 @@ export function runContainerSecurityAnalysis(params: {
       });
     }
 
+    unregisterScanAbortController(scanId);
     completeScanJob(scanId);
     updateEngineHealth({
       engineId: 'container',
@@ -264,6 +272,7 @@ export function runContainerSecurityAnalysis(params: {
     };
   } catch (err) {
     failScanJob(scanId, err instanceof Error ? err.message : 'Container analysis failed');
+    unregisterScanAbortController(scanId);
     throw err;
   }
 }

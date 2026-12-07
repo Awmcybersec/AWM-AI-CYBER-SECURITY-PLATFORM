@@ -97,6 +97,12 @@ export async function runDastAssessment(params: {
   alertsCreated: number;
   mode: 'passive' | 'active';
 }> {
+  if (typeof params.targetUrl !== 'string' || params.targetUrl.trim().length === 0) {
+    throw new Error('DAST targetUrl is required.');
+  }
+  if (Buffer.byteLength(params.openApiJson || '', 'utf8') > 1024 * 1024) {
+    throw new Error('DAST OpenAPI document exceeds the 1MB limit.');
+  }
   const scope = validateExecutionScope({
     target: params.targetUrl,
     engineId: 'dast',

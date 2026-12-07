@@ -16,6 +16,10 @@ const EXCLUDED_DIRS = new Set([
   'dist',
   '.cache',
   '.mozilla',
+  'data',
+  '.ssh',
+  '.aws',
+  '.gnupg',
 ]);
 
 const EXCLUDED_RELATIVE_PATHS = new Set([
@@ -29,7 +33,13 @@ const EXCLUDED_RELATIVE_PATHS = new Set([
 function shouldExcludeEntry(relPosix: string, name: string): boolean {
   if (EXCLUDED_DIRS.has(name)) return true;
   if (EXCLUDED_RELATIVE_PATHS.has(relPosix)) return true;
-  if (name === '.env' || name.startsWith('.env.local') || name.startsWith('.env.production')) return true;
+  if (name === '.env' || name.startsWith('.env.')) return true;
+  if (
+    /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|sqlite|sqlite3|db)$/i.test(name) ||
+    /^(?:id_rsa|id_ed25519|credentials(?:\..*)?|service-account(?:\..*)?|\.npmrc|\.netrc|\.pypirc)$/i.test(name)
+  ) {
+    return true;
+  }
   if (relPosix.startsWith('data/awm-platform.db')) return true;
   if (relPosix.startsWith('data/kali-rootfs/')) return true;
   if (relPosix.endsWith('.db-wal') || relPosix.endsWith('.db-shm')) return true;
@@ -93,7 +103,8 @@ export async function GET(req: NextRequest) {
         'Content-Type': 'application/zip',
         'Content-Disposition': `attachment; filename="awm-ai-cyber-security-platform-${stamp}.zip"`,
         'X-Archive-Files': String(stats.files),
-        'Cache-Control': 'no-store',
+        'Cache-Control': 'no-store, private',
+        'X-Content-Type-Options': 'nosniff',
       },
     });
   } catch (err) {

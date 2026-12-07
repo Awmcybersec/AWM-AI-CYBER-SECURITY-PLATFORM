@@ -3,9 +3,12 @@ import {
   completeScanJob,
   createScanJob,
   failScanJob,
+  isScanCancelled,
   recordEvidence,
   recordFinding,
+  registerScanAbortController,
   updateEngineHealth,
+  unregisterScanAbortController,
 } from '@/lib/platform/jobs';
 import type { Confidence, Severity } from '@/lib/types';
 
@@ -484,8 +487,12 @@ export function runSastAnalysis(params: {
 
   try {
     const allIssues: SastIssue[] = [];
+    const controller = registerScanAbortController(scanId);
 
     for (const f of params.files) {
+      if (controller.signal.aborted || isScanCancelled(scanId)) {
+        throw new Error('SAST analysis cancelled or timed out.');
+      }
       const lang = detectLanguage(f.filename, f.language);
       if (lang === 'javascript' || lang === 'typescript') {
         allIssues.push(...analyzeJsTsAst(f.filename, lang, f.content));
@@ -524,6 +531,7 @@ export function runSastAnalysis(params: {
       });
     }
 
+    unregisterScanAbortController(scanId);
     completeScanJob(scanId);
     updateEngineHealth({
       engineId: 'sast',
@@ -534,6 +542,7 @@ export function runSastAnalysis(params: {
     return { scanId, filesScanned: params.files.length, issues: allIssues };
   } catch (err) {
     failScanJob(scanId, err instanceof Error ? err.message : 'SAST analysis failed');
+    unregisterScanAbortController(scanId);
     throw err;
   }
 }

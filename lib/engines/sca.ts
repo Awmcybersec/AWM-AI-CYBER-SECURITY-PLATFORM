@@ -3,9 +3,12 @@ import {
   completeScanJob,
   createScanJob,
   failScanJob,
+  isScanCancelled,
   recordEvidence,
   recordFinding,
+  registerScanAbortController,
   updateEngineHealth,
+  unregisterScanAbortController,
 } from '@/lib/platform/jobs';
 import type { Severity } from '@/lib/types';
 
@@ -231,10 +234,17 @@ export async function runScaAnalysis(params: {
   });
 
   try {
+    const controller = registerScanAbortController(scanId);
+    if (controller.signal.aborted || isScanCancelled(scanId)) {
+      throw new Error('SCA analysis cancelled or timed out.');
+    }
     const vulnerabilities: ScaVulnerability[] = [];
     const licenseRisks: Array<{ packageName: string; license: string; risk: string }> = [];
 
     for (const dep of deps) {
+      if (controller.signal.aborted || isScanCancelled(scanId)) {
+        throw new Error('SCA analysis cancelled or timed out.');
+      }
       for (const adv of LOCAL_ADVISORIES) {
         if (
           adv.ecosystem === dep.ecosystem &&
@@ -275,7 +285,7 @@ export async function runScaAnalysis(params: {
         const osvRes = await fetch('https://api.osv.dev/v1/querybatch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          signal: AbortSignal.timeout(4500),
+          signal: controller.signal,
           body: JSON.stringify({
             queries: deps.slice(0, 30).map((d) => ({
               version: d.version,
@@ -360,6 +370,7 @@ export async function runScaAnalysis(params: {
       });
     }
 
+    unregisterScanAbortController(scanId);
     completeScanJob(scanId);
     updateEngineHealth({
       engineId: 'sca',
@@ -377,6 +388,7 @@ export async function runScaAnalysis(params: {
     };
   } catch (err) {
     failScanJob(scanId, err instanceof Error ? err.message : 'SCA analysis failed');
+    unregisterScanAbortController(scanId);
     throw err;
   }
 }

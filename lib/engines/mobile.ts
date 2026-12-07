@@ -3,9 +3,12 @@ import {
   completeScanJob,
   createScanJob,
   failScanJob,
+  isScanCancelled,
   recordEvidence,
   recordFinding,
+  registerScanAbortController,
   updateEngineHealth,
+  unregisterScanAbortController,
 } from '@/lib/platform/jobs';
 import type { Severity } from '@/lib/types';
 
@@ -77,6 +80,10 @@ export async function runMobileApkAnalysis(params: {
   });
 
   try {
+    const controller = registerScanAbortController(scanId);
+    if (controller.signal.aborted || isScanCancelled(scanId)) {
+      throw new Error('Mobile APK analysis cancelled or timed out.');
+    }
     let manifestXml = params.manifestXmlText || '';
     let networkConfigXml = params.networkSecurityXmlText || '';
     const archiveEntries: string[] = [];
@@ -103,6 +110,9 @@ export async function runMobileApkAnalysis(params: {
       let totalUncompressedBytes = 0;
 
       for (const entry of allEntries) {
+        if (controller.signal.aborted || isScanCancelled(scanId)) {
+          throw new Error('Mobile APK analysis cancelled or timed out.');
+        }
         const name = entry.name;
         if (
           name.startsWith('/') ||
@@ -368,6 +378,7 @@ export async function runMobileApkAnalysis(params: {
       }
     }
 
+    unregisterScanAbortController(scanId);
     completeScanJob(scanId);
     updateEngineHealth({
       engineId: 'mobile',
@@ -378,6 +389,7 @@ export async function runMobileApkAnalysis(params: {
     return { scanId, packageName, archiveEntries, permissions: permList, signingFiles, issues };
   } catch (err) {
     failScanJob(scanId, err instanceof Error ? err.message : 'Mobile APK analysis failed');
+    unregisterScanAbortController(scanId);
     throw err;
   }
 }

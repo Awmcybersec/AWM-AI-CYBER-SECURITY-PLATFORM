@@ -10,7 +10,23 @@ import {
 } from '@/lib/engines/web-studio';
 import { writeAuditLog } from '@/lib/platform/jobs';
 import { toSafePublicError } from '@/lib/security/errors';
+import { redactSensitiveData, redactSensitiveText, redactSensitiveUrl } from '@/lib/security/redaction';
+import { readProxyQueueField } from '@/lib/engines/proxy-queue';
 import { canAccessTenantResource, filterTenantRows, getTenantScope } from '@/lib/tenant/rbac';
+import { getContentLengthError } from '@/lib/security/request-limits';
+
+function redactStoredHeaders(
+  queueId: string,
+  column: 'headers_json' | 'response_headers_json',
+  storedValue: string
+): string {
+  const plaintext = readProxyQueueField(queueId, column, storedValue);
+  try {
+    return JSON.stringify(redactSensitiveData(JSON.parse(plaintext), { includePersonalData: true }));
+  } catch {
+    return redactSensitiveText(plaintext, { includePersonalData: true });
+  }
+}
 
 export async function GET(req: NextRequest) {
   const auth = requireAuth(req, 'viewer');
@@ -66,15 +82,36 @@ export async function GET(req: NextRequest) {
     organization_id?: string | null;
     department_id?: string | null;
   }>;
-  const history = filterTenantRows(auth.ctx.user, rawHistory).slice(0, 200);
+  const history = redactSensitiveData(filterTenantRows(auth.ctx.user, rawHistory).slice(0, 200), {
+    includePersonalData: true,
+  });
 
   const rawProxyQueue = db
     .prepare('SELECT * FROM proxy_queue WHERE organization_id = ? ORDER BY created_at DESC LIMIT 100')
     .all(scope.organizationId) as Array<{
+    id: string;
+    url: string;
+    headers_json: string;
+    body: string;
+    response_headers_json: string | null;
+    response_body: string | null;
     organization_id?: string | null;
     department_id?: string | null;
   }>;
-  const proxyQueue = filterTenantRows(auth.ctx.user, rawProxyQueue).slice(0, 50);
+  const proxyQueue = filterTenantRows(auth.ctx.user, rawProxyQueue)
+    .slice(0, 50)
+    .map((row) => ({
+      ...row,
+      url: redactSensitiveUrl(readProxyQueueField(row.id, 'url', row.url), { includePersonalData: true }),
+      headers_json: redactStoredHeaders(row.id, 'headers_json', row.headers_json),
+      body: redactSensitiveText(readProxyQueueField(row.id, 'body', row.body), { includePersonalData: true }),
+      response_headers_json: row.response_headers_json
+        ? redactStoredHeaders(row.id, 'response_headers_json', row.response_headers_json)
+        : null,
+      response_body: row.response_body !== null
+        ? redactSensitiveText(readProxyQueueField(row.id, 'response_body', row.response_body), { includePersonalData: true })
+        : null,
+    }));
 
   // Build live Site Map grouped by host & path
   const rawSiteMapRows = db
@@ -89,7 +126,9 @@ export async function GET(req: NextRequest) {
     organization_id?: string | null;
     department_id?: string | null;
   }>;
-  const siteMapRows = filterTenantRows(auth.ctx.user, rawSiteMapRows).slice(0, 300);
+  const siteMapRows = redactSensitiveData(filterTenantRows(auth.ctx.user, rawSiteMapRows).slice(0, 300), {
+    includePersonalData: true,
+  });
 
   const siteMap: Record<string, Array<{ path: string; methods: string[]; lastStatus: number }>> = {};
   for (const row of siteMapRows) {
@@ -102,7 +141,10 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  return NextResponse.json({ history, proxyQueue, siteMap });
+  return NextResponse.json(
+    { history, proxyQueue, siteMap },
+    { headers: { 'Cache-Control': 'no-store, private', 'X-Content-Type-Options': 'nosniff' } }
+  );
 }
 
 export async function POST(req: NextRequest) {
@@ -110,6 +152,8 @@ export async function POST(req: NextRequest) {
   if (auth.errorResponse) return auth.errorResponse;
 
   const scope = getTenantScope(auth.ctx.user);
+  const lengthError = getContentLengthError(req, 3 * 1024 * 1024, 'Web Studio');
+  if (lengthError) return NextResponse.json({ error: lengthError }, { status: 413 });
   const body = await req.json().catch(() => null);
   const action = String(body?.action || '');
 
@@ -119,11 +163,12 @@ export async function POST(req: NextRequest) {
       const asset = db
         .prepare('SELECT organization_id, department_id FROM assets WHERE id = ?')
         .get(String(body.assetId)) as { organization_id: string; department_id: string | null } | undefined;
-      if (asset) {
-        const access = canAccessTenantResource(auth.ctx.user, asset);
-        if (!access.allowed) {
-          return NextResponse.json({ error: access.reason }, { status: 403 });
-        }
+      if (!asset) {
+        return NextResponse.json({ error: 'Asset was not found in the AWM Asset Registry.' }, { status: 403 });
+      }
+      const access = canAccessTenantResource(auth.ctx.user, asset);
+      if (!access.allowed) {
+        return NextResponse.json({ error: access.reason }, { status: 403 });
       }
     }
 
@@ -184,7 +229,10 @@ export async function POST(req: NextRequest) {
         organizationId: scope.organizationId,
         departmentId: scope.departmentId,
       });
-      return NextResponse.json({ exchange });
+      return NextResponse.json(
+        { exchange: redactSensitiveData(exchange, { includePersonalData: true }) },
+        { headers: { 'Cache-Control': 'no-store, private' } }
+      );
     }
 
     if (action === 'proxy_enqueue') {
@@ -210,7 +258,9 @@ export async function POST(req: NextRequest) {
         modifiedBody: body.modifiedBody,
         actor: auth.ctx.user,
       });
-      return NextResponse.json(result);
+      return NextResponse.json(redactSensitiveData(result, { includePersonalData: true }), {
+        headers: { 'Cache-Control': 'no-store, private' },
+      });
     }
 
     if (action === 'intruder') {

@@ -39,6 +39,15 @@ export async function runFuzzingScan(params: {
   departmentId?: string | null;
   startedBy: string;
 }): Promise<{ scanId: string; totalTested: number; hits: FuzzHit[] }> {
+  if (!/^https?:\/\//i.test(params.urlTemplate)) {
+    throw new Error('Fuzzing urlTemplate must be an absolute HTTP or HTTPS URL.');
+  }
+  if (!params.urlTemplate.includes('FUZZ') && params.mode !== 'vhost') {
+    throw new Error('Directory/file/parameter fuzzing requires an FUZZ placeholder in urlTemplate.');
+  }
+  if (params.mode === 'vhost' && !/^https?:\/\//i.test(params.urlTemplate)) {
+    throw new Error('VHost fuzzing requires an absolute HTTP or HTTPS URL.');
+  }
   const sampleUrl = params.urlTemplate.replace(/FUZZ/g, params.wordlist[0] || 'health');
   const scope = validateExecutionScope({
     target: sampleUrl,

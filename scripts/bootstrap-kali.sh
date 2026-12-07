@@ -2,6 +2,7 @@
 set -euo pipefail
 
 PROJECT_ROOT="${AWM_PROJECT_ROOT:-/app/applet}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 KALI_ROOT="${AWM_KALI_ROOT:-${KALI_ROOT:-/opt/awm-kali/rootfs}}"
 KALI_BASE_DIR="$(dirname "$KALI_ROOT")"
 WORKSPACES_DIR="${WORKSPACES_DIR:-$PROJECT_ROOT/data/workspaces}"
@@ -31,47 +32,7 @@ if [[ ! -f "$KALI_ROOT/etc/os-release" ]] || ! grep -qi "kali" "$KALI_ROOT/etc/o
   TMP_OCI=$(mktemp -d /tmp/awm-kali-oci-XXXXXX)
   trap 'rm -rf "$TMP_OCI"' EXIT
 
-  node -e '
-    const fs = require("node:fs");
-    const path = require("node:path");
-    const { Readable } = require("node:stream");
-    const { pipeline } = require("node:stream/promises");
-    const targetArch = process.argv[2] || "amd64";
-
-    async function fetchJson(url, headers = {}) {
-      const res = await fetch(url, { headers });
-      if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-      return res.json();
-    }
-
-    (async () => {
-      const tok = await fetchJson("https://auth.docker.io/token?service=registry.docker.io&scope=repository:kalilinux/kali-rolling:pull");
-      const headers = {
-        Authorization: `Bearer ${tok.token}`,
-        Accept: "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json"
-      };
-      let manifest = await fetchJson("https://registry-1.docker.io/v2/kalilinux/kali-rolling/manifests/latest", headers);
-      if (Array.isArray(manifest.manifests)) {
-        const archMatch = manifest.manifests.find(m => m.platform && m.platform.architecture === targetArch && m.platform.os === "linux") || manifest.manifests[0];
-        manifest = await fetchJson(`https://registry-1.docker.io/v2/kalilinux/kali-rolling/manifests/${archMatch.digest}`, {
-          Authorization: `Bearer ${tok.token}`,
-          Accept: "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
-        });
-      }
-      const outDir = process.argv[1];
-      let idx = 0;
-      for (const layer of manifest.layers || []) {
-        const layerFile = path.join(outDir, `layer-${idx++}.tar.gz`);
-        const res = await fetch(`https://registry-1.docker.io/v2/kalilinux/kali-rolling/blobs/${layer.digest}`, {
-          headers: { Authorization: `Bearer ${tok.token}` }
-        });
-        if (!res.ok || !res.body) throw new Error(`Layer download failed: ${res.status}`);
-        await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(layerFile));
-        const st = fs.statSync(layerFile);
-        console.log(`Downloaded ${layerFile} (${st.size} bytes)`);
-      }
-    })().catch(e => { console.error(e); process.exit(1); });
-  ' "$TMP_OCI" "$OCI_ARCH"
+  node "$SCRIPT_DIR/download-kali-rootfs.mjs" "$TMP_OCI" "$OCI_ARCH"
 
   for tarf in "$TMP_OCI"/layer-*.tar.gz; do
     tar --numeric-owner -xzf "$tarf" -C "$KALI_ROOT"

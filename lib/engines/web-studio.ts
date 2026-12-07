@@ -14,6 +14,7 @@ import {
 } from '@/lib/platform/jobs';
 import { compileSafeRegex, safeRegexTest } from '@/lib/security/regex';
 import { validateExecutionScope } from '@/lib/security/scope';
+import { encodeProxyQueueValue, readProxyQueueField } from './proxy-queue';
 import { canAccessTenantResource } from '@/lib/tenant/rbac';
 import type { UserRecord } from '@/lib/types';
 
@@ -575,9 +576,9 @@ export function enqueueProxyIntercept(params: {
     organizationId,
     departmentId,
     params.method.toUpperCase(),
-    params.url,
-    JSON.stringify(params.headers),
-    params.body,
+    encodeProxyQueueValue(params.url),
+    encodeProxyQueueValue(JSON.stringify(params.headers)),
+    encodeProxyQueueValue(params.body),
     new Date().toISOString()
   );
   return id;
@@ -628,7 +629,10 @@ export async function resolveProxyIntercept(params: {
     return { status: 'dropped', exchange: null };
   }
 
-  const targetUrl = params.modifiedUrl || item.url;
+  const storedUrl = readProxyQueueField(params.queueId, 'url', item.url);
+  const storedHeaders = readProxyQueueField(params.queueId, 'headers_json', item.headers_json);
+  const storedBody = readProxyQueueField(params.queueId, 'body', item.body);
+  const targetUrl = params.modifiedUrl || storedUrl;
   const organizationId = item.organization_id || params.actor?.organization_id || 'org-default-enterprise';
   const departmentId = item.department_id ?? params.actor?.department_id ?? null;
   const scope = validateExecutionScope({
@@ -642,9 +646,9 @@ export async function resolveProxyIntercept(params: {
     throw new Error(scope.reason || 'Modified URL outside authorized scope');
   }
 
-  const headers = params.modifiedHeaders || JSON.parse(item.headers_json);
+  const headers = params.modifiedHeaders || JSON.parse(storedHeaders);
   const method = params.modifiedMethod || item.method;
-  const body = params.modifiedBody !== undefined ? params.modifiedBody : item.body;
+  const body = params.modifiedBody !== undefined ? params.modifiedBody : storedBody;
 
   const exchange = await executeAndRecordHttp({
     url: targetUrl,
@@ -666,12 +670,12 @@ export async function resolveProxyIntercept(params: {
     WHERE id = ?
   `).run(
     method,
-    targetUrl,
-    JSON.stringify(headers),
-    body,
+    encodeProxyQueueValue(targetUrl),
+    encodeProxyQueueValue(JSON.stringify(headers)),
+    encodeProxyQueueValue(body),
     exchange.statusCode,
-    JSON.stringify(exchange.responseHeaders),
-    exchange.responseBody.slice(0, 32768),
+    encodeProxyQueueValue(JSON.stringify(exchange.responseHeaders)),
+    encodeProxyQueueValue(exchange.responseBody.slice(0, 32768)),
     now,
     params.queueId
   );

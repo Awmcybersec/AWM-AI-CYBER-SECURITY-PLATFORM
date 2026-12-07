@@ -30,6 +30,7 @@ export type EngineId =
   | 'container'
   | 'cloud_iac'
   | 'mobile'
+  | 'iot_ot'
   | 'websocket'
   | 'oast'
   | 'exploitation'

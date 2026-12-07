@@ -192,6 +192,16 @@ const DEFAULT_ENGINES: Array<{
     runtime_limitations: 'Dynamic Android instrumentation requires an authorized ADB/emulator runtime (not attached).',
   },
   {
+    engine_id: 'iot_ot',
+    name: 'AWM IoT & OT Passive Inventory Assessment',
+    category: 'IoT & OT Security',
+    version: '1.0.0',
+    status: 'OPERATIONAL',
+    capabilities: ['Passive Inventory Import', 'Tenant-Scoped Device Inventory', 'Reported OT Protocol Exposure Assessment', 'Evidence-Linked Findings'],
+    required_permissions: 'Analyst role to import and assess authorized inventory data',
+    runtime_limitations: 'Analyzes supplied passive exports and reviewed inventory only; performs no network probes, device commands, or independent reachability verification.',
+  },
+  {
     engine_id: 'websocket',
     name: 'AWM WebSocket Security Studio',
     category: 'API & Auth',
@@ -350,6 +360,10 @@ function runMigrations(db: DatabaseSync) {
       }
     }
   }
+}
+
+export function migrateDatabaseConnection(db: DatabaseSync): void {
+  runMigrations(db);
 }
 
 function seedDefaults(db: DatabaseSync) {

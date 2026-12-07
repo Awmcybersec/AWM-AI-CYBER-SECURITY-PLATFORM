@@ -29,6 +29,20 @@ async function api(route, token = null, opts = {}) {
   return { status: res.status, json, text, res };
 }
 
+async function approveResponseAction(token, responseAction) {
+  if (responseAction.approval_status !== 'pending_approval') {
+    return { status: 200, json: { responseAction } };
+  }
+  return api('/api/cp', token, {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'decide_response',
+      actionId: responseAction.id,
+      decision: 'approved',
+    }),
+  });
+}
+
 async function run() {
   console.log('=== AWM Cyber Protection Infrastructure Verification ===');
   const standaloneServer = path.resolve('.next/standalone/server.js');
@@ -437,6 +451,37 @@ async function run() {
     assert.equal(lowRiskResp.status, 201);
     assert.equal(lowRiskResp.json.responseAction.approval_status, 'auto_approved');
     assert.equal(lowRiskResp.json.responseAction.execution_status, 'executed');
+    assert.match(lowRiskResp.json.responseAction.result_notes, /in-app notification/);
+    const ownerNotifications = await api('/api/notifications', adminToken);
+    assert.ok(
+      ownerNotifications.json.notifications.some((notification) =>
+        notification.message === 'Low-risk owner notification test'
+      ),
+      'notify_owner must create a tenant-scoped in-app notification for the owner'
+    );
+
+    const missingRecoveryRequest = await api('/api/cp', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'request_response',
+        assetId: srvAssetId,
+        actionType: 'backup_snapshot_lock',
+        executionMode: 'controlled_local',
+        targetEntity: 'prod-core-01',
+        reason: 'Ensure absent recovery plans do not produce success-shaped results',
+        rollbackPlan: 'No local rollback is available.',
+      }),
+    });
+    const missingRecoveryResult = await api('/api/cp', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'decide_response',
+        actionId: missingRecoveryRequest.json.responseAction.id,
+        decision: 'approved',
+      }),
+    });
+    assert.equal(missingRecoveryResult.json.responseAction.execution_status, 'failed');
+    assert.match(missingRecoveryResult.json.responseAction.result_notes, /No recovery plan exists/);
 
     const highRiskExt = await api('/api/cp', adminToken, {
       method: 'POST',
@@ -497,12 +542,22 @@ async function run() {
     });
     assert.equal(localBlockReq.status, 201);
     const localBlockId = localBlockReq.json.responseAction.id;
-    const localBlockExec = await api('/api/cp', adminToken, {
+    const localBlockExec = await approveResponseAction(adminToken, localBlockReq.json.responseAction);
+    assert.equal(localBlockExec.status, 200);
+    assert.equal(localBlockExec.json.responseAction.execution_status, 'executed');
+    assert.match(localBlockExec.json.responseAction.result_notes, /does not enforce a host, firewall, endpoint, or network control/);
+
+    const duplicateLocalExec = await api('/api/cp', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'execute_response', actionId: localBlockId }),
+    });
+    assert.equal(duplicateLocalExec.status, 400, 'A response action must not execute more than once');
+
+    const repeatedDecision = await api('/api/cp', adminToken, {
       method: 'POST',
       body: JSON.stringify({ action: 'decide_response', actionId: localBlockId, decision: 'approved' }),
     });
-    assert.equal(localBlockExec.status, 200);
-    assert.equal(localBlockExec.json.responseAction.execution_status, 'executed');
+    assert.equal(repeatedDecision.status, 400, 'A finalized response action must not be approved again');
 
     const localRollback = await api('/api/cp', adminToken, {
       method: 'POST',
@@ -510,7 +565,12 @@ async function run() {
     });
     assert.equal(localRollback.status, 200);
     assert.equal(localRollback.json.responseAction.execution_status, 'rolled_back');
-    console.log('[PASS] 8. Approval gates, analyst RBAC 403, blocked_no_connector, local block & rollback verified.');
+    const repeatedRollback = await api('/api/cp', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'rollback_response', actionId: localBlockId }),
+    });
+    assert.equal(repeatedRollback.status, 400, 'A rolled-back action must not be rolled back again');
+    console.log('[PASS] 8. Approval gates, analyst RBAC 403, local-only policy disclosure, and response-action state transitions verified.');
 
     // 9. Incident 13-Stage Lifecycle + Recovery SHA-256 Verification Gate
     const alertsForSrv = wsAfterSweep.json.alerts.filter((a) => a.asset_id === srvAssetId);
@@ -613,6 +673,96 @@ async function run() {
     const rawConnRow = db2.prepare('SELECT encrypted_secret_json FROM cp_connectors WHERE id = ?').get(connRes.json.connector.id);
     assert.ok(rawConnRow.encrypted_secret_json && !rawConnRow.encrypted_secret_json.includes('super-secret-fw-token-2026'));
 
+    const fixtureConnectorUrl = `http://127.0.0.1:${PORT}/api/fixtures/api/cp-connector`;
+    const fixtureConnector = await api('/api/cp', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'upsert_connector',
+        connectorType: 'firewall',
+        name: 'Controlled Firewall Fixture',
+        endpointUrl: fixtureConnectorUrl,
+      }),
+    });
+    assert.equal(fixtureConnector.status, 201);
+    const connectorTest = await api('/api/cp', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'test_connector', connectorId: fixtureConnector.json.connector.id }),
+    });
+    assert.equal(connectorTest.status, 200);
+    assert.equal(connectorTest.json.connector.status, 'CONNECTED');
+
+    const confirmedExternalRequest = await api('/api/cp', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'request_response',
+        actionType: 'block_ip',
+        executionMode: 'external_connector',
+        targetEntity: '203.0.113.88',
+        reason: 'Confirm external connector acknowledgment',
+        rollbackPlan: 'Remove the rule through the external firewall.',
+      }),
+    });
+    assert.equal(confirmedExternalRequest.status, 201);
+    const confirmedExternal = await approveResponseAction(adminToken, confirmedExternalRequest.json.responseAction);
+    assert.equal(confirmedExternal.status, 200);
+    assert.equal(confirmedExternal.json.responseAction.execution_status, 'executed');
+    assert.match(confirmedExternal.json.responseAction.result_notes, /confirmed execution/);
+
+    const externalRollback = await api('/api/cp', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'rollback_response', actionId: confirmedExternal.json.responseAction.id }),
+    });
+    assert.equal(externalRollback.status, 400, 'Internal rollback must not claim to undo an external connector action');
+
+    const unconfirmedUrl = `http://127.0.0.1:${PORT}/api/fixtures/api/cp-connector-unconfirmed`;
+    await api('/api/cp', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'upsert_connector',
+        connectorType: 'firewall',
+        name: 'Unconfirmed Firewall Fixture',
+        endpointUrl: unconfirmedUrl,
+      }),
+    });
+    const unconfirmedTest = await api('/api/cp', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'test_connector', connectorId: fixtureConnector.json.connector.id }),
+    });
+    assert.equal(unconfirmedTest.json.connector.status, 'CONNECTED');
+    const unconfirmedRequest = await api('/api/cp', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'request_response',
+        actionType: 'block_ip',
+        executionMode: 'external_connector',
+        targetEntity: '203.0.113.89',
+        reason: 'Reject unconfirmed external connector response',
+        rollbackPlan: 'No external action should be considered complete.',
+      }),
+    });
+    const unconfirmedExecution = await approveResponseAction(adminToken, unconfirmedRequest.json.responseAction);
+    assert.equal(unconfirmedExecution.json.responseAction.execution_status, 'failed');
+    assert.match(unconfirmedExecution.json.responseAction.result_notes, /without a matching execution confirmation/);
+
+    const db3 = new DatabaseSync(DB_PATH);
+    db3.prepare("UPDATE cp_connectors SET endpoint_url = 'http://169.254.169.254/latest/meta-data/' WHERE id = ?")
+      .run(fixtureConnector.json.connector.id);
+    db3.close();
+    const unsafeRequest = await api('/api/cp', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'request_response',
+        actionType: 'block_ip',
+        executionMode: 'external_connector',
+        targetEntity: '203.0.113.90',
+        reason: 'Ensure connector address is revalidated at execution',
+        rollbackPlan: 'No external action should be considered complete.',
+      }),
+    });
+    const unsafeExecution = await approveResponseAction(adminToken, unsafeRequest.json.responseAction);
+    assert.equal(unsafeExecution.json.responseAction.execution_status, 'failed');
+    assert.match(unsafeExecution.json.responseAction.result_notes, /metadata addresses are strictly blocked/i);
+
     const rptRes = await api('/api/cp', adminToken, {
       method: 'POST',
       body: JSON.stringify({
@@ -624,7 +774,7 @@ async function run() {
     assert.equal(rptRes.status, 201);
     assert.equal(rptRes.json.report.integrity_sha256.length, 64);
     assert.ok(rptRes.json.report.markdown_content.includes('Explicit Monitoring Gaps & Limitations'));
-    console.log('[PASS] 10. Connector AES-GCM secret encryption & SHA-256 report generation verified.');
+    console.log('[PASS] 10. Connector secret encryption, explicit action acknowledgment, execution-time URL safety, rollback boundaries, and report integrity verified.');
 
     // 11. Multi-Tenant Cross-Org Isolation (403 on read/check/delete + isolated GET list)
     const crossCheck = await api('/api/cp', tenantBToken, {

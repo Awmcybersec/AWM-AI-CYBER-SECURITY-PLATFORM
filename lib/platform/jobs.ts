@@ -8,6 +8,7 @@ import type {
   ScanStatus,
   Severity,
 } from '@/lib/types';
+import { redactSensitiveData, redactSensitiveText } from '@/lib/security/redaction';
 
 export const MAX_CONCURRENT_SCANS = 8;
 const MAX_SCAN_DURATION_MS = 90_000;
@@ -74,6 +75,14 @@ export function cancelScanJob(scanId: string, cancelledBy: string): boolean {
     ).run(new Date().toISOString(), `Cancelled by ${cancelledBy}`, scanId);
   }
   return true;
+}
+
+export function isScanCancelled(scanId: string): boolean {
+  const db = getDb();
+  const job = db.prepare('SELECT status FROM scan_jobs WHERE id = ?').get(scanId) as
+    | { status: ScanStatus }
+    | undefined;
+  return job?.status === 'cancelled';
 }
 
 function resolveJobTenantContext(params: {
@@ -168,8 +177,8 @@ export function createScanJob(params: {
     params.engineId,
     params.engineName,
     params.mode,
-    params.targetSummary,
-    JSON.stringify(params.config),
+    redactSensitiveText(params.targetSummary),
+    JSON.stringify(redactSensitiveData(params.config)),
     params.startedBy,
     params.approvalId ?? null,
     now,
@@ -241,9 +250,9 @@ export function recordEvidence(params: {
     tenant.departmentId,
     params.engineId,
     params.evidenceType,
-    params.title,
-    JSON.stringify(params.content),
-    params.rawExcerpt.slice(0, 12000),
+    redactSensitiveText(params.title),
+    JSON.stringify(redactSensitiveData(params.content)),
+    redactSensitiveText(params.rawExcerpt).slice(0, 12000),
     now
   );
 
@@ -273,7 +282,7 @@ export function recordFinding(params: {
   const fingerprint = crypto
     .createHash('sha256')
     .update(
-      `${tenant.organizationId}|${params.assetId ?? 'unassigned'}|${params.engineId}|${params.title}|${params.affectedComponent}`
+      `${tenant.organizationId}|${params.assetId ?? 'unassigned'}|${params.engineId}|${redactSensitiveText(params.title)}|${redactSensitiveText(params.affectedComponent)}`
     )
     .digest('hex');
 
@@ -326,15 +335,15 @@ export function recordFinding(params: {
     tenant.organizationId,
     tenant.departmentId,
     params.engineId,
-    params.title,
+    redactSensitiveText(params.title),
     params.category,
     params.severity,
     params.confidence,
-    params.affectedComponent,
-    params.detectionMethod,
+    redactSensitiveText(params.affectedComponent),
+    redactSensitiveText(params.detectionMethod),
     params.evidenceId ?? null,
-    params.verificationInstructions,
-    params.remediationGuidance,
+    redactSensitiveText(params.verificationInstructions),
+    redactSensitiveText(params.remediationGuidance),
     validationTier,
     owaspCategory,
     fingerprint,
@@ -345,7 +354,7 @@ export function recordFinding(params: {
   if (params.severity === 'critical' || params.severity === 'high') {
     addNotification({
       title: `${params.severity.toUpperCase()} Finding Detected`,
-      message: `${params.title} on ${params.affectedComponent}`,
+      message:       `${redactSensitiveText(params.title)} on ${redactSensitiveText(params.affectedComponent)}`,
       severity: params.severity,
       linkView: 'findings',
       organizationId: tenant.organizationId,
@@ -420,7 +429,7 @@ export function writeAuditLog(params: {
 }) {
   const db = getDb();
   const id = crypto.randomUUID();
-  const detailsJson = JSON.stringify(params.details ?? {});
+  const detailsJson = JSON.stringify(redactSensitiveData(params.details ?? {}));
   const ipAddress = params.ipAddress ?? '127.0.0.1';
   const createdAt = new Date().toISOString();
 

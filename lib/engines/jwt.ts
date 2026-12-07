@@ -2,10 +2,14 @@ import {
   completeScanJob,
   createScanJob,
   failScanJob,
+  isScanCancelled,
   recordEvidence,
   recordFinding,
+  registerScanAbortController,
   updateEngineHealth,
+  unregisterScanAbortController,
 } from '@/lib/platform/jobs';
+import { redactSensitiveRecord } from '@/lib/security/redaction';
 import type { Severity } from '@/lib/types';
 
 function decodeBase64Url(segment: string): string {
@@ -64,6 +68,10 @@ export function analyzeJwtToken(params: {
   });
 
   try {
+    const controller = registerScanAbortController(scanId);
+    if (controller.signal.aborted || isScanCancelled(scanId)) {
+      throw new Error('JWT analysis cancelled or timed out.');
+    }
     const issues: JwtIssue[] = [];
     const alg = String(header.alg || '');
     const signaturePresent = parts[2].trim().length > 0;
@@ -147,7 +155,7 @@ export function analyzeJwtToken(params: {
     }
 
     const sensitiveKeys = Object.keys(payload).filter((k) =>
-      /password|secret|ssn|credit|private|api_?key/i.test(k)
+      /password|secret|ssn|credit|private|api[_-]?key|token|credential/i.test(k)
     );
     if (sensitiveKeys.length > 0) {
       issues.push({
@@ -158,6 +166,7 @@ export function analyzeJwtToken(params: {
       });
     }
 
+    const safeHeader = redactSensitiveRecord(header);
     const evId = recordEvidence({
       scanId,
       assetId: params.assetId ?? null,
@@ -166,8 +175,14 @@ export function analyzeJwtToken(params: {
       engineId: 'jwt',
       evidenceType: 'jwt_inspection',
       title: `JWT Structural & Security Audit (${alg || 'unknown alg'})`,
-      content: { header, payloadKeys: Object.keys(payload), signaturePresent, expiryStatus, issues },
-      rawExcerpt: `Header: ${JSON.stringify(header)}\nClaims: ${JSON.stringify(Object.keys(payload))}\nIssues: ${issues.length}`,
+      content: {
+        header: safeHeader,
+        payloadKeys: Object.keys(payload),
+        signaturePresent,
+        expiryStatus,
+        issues,
+      },
+      rawExcerpt: `Header: ${JSON.stringify(safeHeader)}\nClaims: ${JSON.stringify(Object.keys(payload))}\nIssues: ${issues.length}`,
     });
 
     for (const issue of issues) {
@@ -191,6 +206,7 @@ export function analyzeJwtToken(params: {
       }
     }
 
+    unregisterScanAbortController(scanId);
     completeScanJob(scanId);
     updateEngineHealth({
       engineId: 'jwt',
@@ -198,9 +214,17 @@ export function analyzeJwtToken(params: {
       lastTestStatus: `Inspected JWT (alg=${alg}, ${issues.length} findings)`,
     });
 
-    return { scanId, header, payload, signaturePresent, issues, expiryStatus };
+    return {
+      scanId,
+      header: redactSensitiveRecord(header),
+      payload: redactSensitiveRecord(payload),
+      signaturePresent,
+      issues,
+      expiryStatus,
+    };
   } catch (err) {
     failScanJob(scanId, err instanceof Error ? err.message : 'JWT analysis failed');
+    unregisterScanAbortController(scanId);
     throw err;
   }
 }

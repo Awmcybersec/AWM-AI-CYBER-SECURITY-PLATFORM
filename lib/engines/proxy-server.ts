@@ -10,6 +10,8 @@ import tls from 'node:tls';
 import { promisify } from 'node:util';
 import { getDb } from '@/lib/db';
 import { logger } from '@/lib/logger';
+import { encodeProxyQueueValue, readProxyQueueField } from './proxy-queue';
+import { decryptProviderSecret, encryptProviderSecret } from '@/lib/security/secret-keyring';
 import {
   isLocalFixtureUrl,
   isPrivateOrLinkLocalIp,
@@ -17,6 +19,11 @@ import {
   validateResolvedAddressSafety,
   validateUrlSafety,
 } from '@/lib/security/scope';
+import {
+  redactSensitiveHeaders,
+  redactSensitiveText,
+  redactSensitiveUrl,
+} from '@/lib/security/redaction';
 
 const execFileAsync = promisify(execFile);
 const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
@@ -148,40 +155,46 @@ async function generateRootCaKeypair(): Promise<StoredRootCa> {
 }
 
 export async function ensureRootCa(): Promise<StoredRootCa> {
-  const db = getDb();
-  const existing = db
+  const existing = getDb()
     .prepare("SELECT value_json FROM platform_settings WHERE key = 'proxy_root_ca'")
     .get() as { value_json: string } | undefined;
 
   if (existing) {
-    try {
-      const parsed = JSON.parse(existing.value_json) as StoredRootCa;
-      if (parsed.certPem && parsed.keyPem && parsed.fingerprintSha256) {
-        return parsed;
-      }
-    } catch {
-      // regenerate
+    const parsed = JSON.parse(existing.value_json) as StoredRootCa & { privateKeyEncrypted?: boolean };
+    if (!parsed.certPem || !parsed.keyPem || !parsed.fingerprintSha256) {
+      throw new Error('Stored proxy Root CA record is incomplete; regenerate it with Platform Super Admin approval.');
     }
+    if (parsed.privateKeyEncrypted) {
+      return { ...parsed, keyPem: decryptProviderSecret(parsed.keyPem) };
+    }
+
+    persistRootCa(parsed);
+    return parsed;
   }
 
   const created = await generateRootCaKeypair();
-  db.prepare(
-    `INSERT INTO platform_settings (key, value_json, updated_at)
-     VALUES ('proxy_root_ca', ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-  ).run(JSON.stringify(created), new Date().toISOString());
-
+  persistRootCa(created);
   return created;
+}
+
+function persistRootCa(ca: StoredRootCa): void {
+  const encrypted = {
+    ...ca,
+    keyPem: encryptProviderSecret(ca.keyPem),
+    privateKeyEncrypted: true,
+  };
+  getDb()
+    .prepare(
+      `INSERT INTO platform_settings (key, value_json, updated_at)
+       VALUES ('proxy_root_ca', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+    )
+    .run(JSON.stringify(encrypted), new Date().toISOString());
 }
 
 export async function regenerateRootCa(): Promise<StoredRootCa> {
   const created = await generateRootCaKeypair();
-  const db = getDb();
-  db.prepare(
-    `INSERT INTO platform_settings (key, value_json, updated_at)
-     VALUES ('proxy_root_ca', ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-  ).run(JSON.stringify(created), new Date().toISOString());
+  persistRootCa(created);
   getProxyState().leafCache.clear();
   return created;
 }
@@ -365,6 +378,14 @@ function recordProxyHistory(params: {
   const db = getDb();
   const orgId = params.organizationId || 'org-default-enterprise';
   const engagementId = orgId === 'org-default-enterprise' ? 'engagement-local-lab' : null;
+  const storedUrl = redactSensitiveUrl(params.url);
+  let storedPath = redactSensitiveText(params.path);
+  try {
+    const parsedUrl = new URL(storedUrl);
+    storedPath = parsedUrl.pathname + parsedUrl.search;
+  } catch {
+    // CONNECT tunnel paths may be host:port rather than URLs.
+  }
   db.prepare(`
     INSERT INTO http_history (
       id, asset_id, scan_id, engagement_id, organization_id, department_id, source, method, url, host, path, status_code,
@@ -378,15 +399,15 @@ function recordProxyHistory(params: {
     orgId,
     params.departmentId ?? null,
     params.method,
-    params.url,
+    storedUrl,
     params.host,
-    params.path,
+    storedPath,
     params.statusCode,
     params.contentType,
-    JSON.stringify(params.requestHeaders),
-    params.requestBody.slice(0, 32768),
-    JSON.stringify(params.responseHeaders),
-    params.responseBody.slice(0, 65536),
+    JSON.stringify(redactSensitiveHeaders(params.requestHeaders)),
+    redactSensitiveText(params.requestBody).slice(0, 32768),
+    JSON.stringify(redactSensitiveHeaders(params.responseHeaders)),
+    redactSensitiveText(params.responseBody).slice(0, 65536),
     params.durationMs,
     params.sizeBytes,
     params.isIntercepted ? 1 : 0,
@@ -424,7 +445,10 @@ async function waitForProxyQueueResolution(queueId: string, timeoutMs = 25000): 
     if (row.status === 'forwarded') {
       let headers: Record<string, string> = {};
       try {
-        headers = row.response_headers_json ? JSON.parse(row.response_headers_json) : {};
+        const responseHeaders = row.response_headers_json
+          ? readProxyQueueField(queueId, 'response_headers_json', row.response_headers_json)
+          : '{}';
+        headers = JSON.parse(responseHeaders);
       } catch {
         headers = {};
       }
@@ -432,7 +456,7 @@ async function waitForProxyQueueResolution(queueId: string, timeoutMs = 25000): 
         status: 'forwarded',
         responseStatus: row.response_status ?? 200,
         responseHeaders: headers,
-        responseBody: row.response_body ?? '',
+        responseBody: readProxyQueueField(queueId, 'response_body', row.response_body),
       };
     }
 
@@ -561,7 +585,17 @@ async function handleProxiedHttpExchange(
     db.prepare(`
       INSERT INTO proxy_queue (id, asset_id, organization_id, department_id, method, url, headers_json, body, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-    `).run(queueId, assetId, orgId, state.departmentId ?? null, method, fullUrl, JSON.stringify(cleanHeaders), bodyStr, new Date().toISOString());
+    `).run(
+      queueId,
+      assetId,
+      orgId,
+      state.departmentId ?? null,
+      method,
+      encodeProxyQueueValue(fullUrl),
+      encodeProxyQueueValue(JSON.stringify(cleanHeaders)),
+      encodeProxyQueueValue(bodyStr),
+      new Date().toISOString()
+    );
 
     const decision = await waitForProxyQueueResolution(queueId);
     if (decision.status !== 'forwarded') {

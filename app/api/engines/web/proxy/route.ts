@@ -12,25 +12,34 @@ import { writeAuditLog } from '@/lib/platform/jobs';
 import { toSafePublicError } from '@/lib/security/errors';
 import { getTenantScope, isPlatformSuperAdmin } from '@/lib/tenant/rbac';
 
+const noStoreHeaders = { 'Cache-Control': 'no-store, private', 'X-Content-Type-Options': 'nosniff' };
+
 export async function GET(req: NextRequest) {
   const auth = requireAuth(req, 'viewer');
   if (auth.errorResponse) return auth.errorResponse;
 
-  const { searchParams } = new URL(req.url);
-  if (searchParams.get('download') === 'ca') {
-    const ca = await ensureRootCa();
-    return new NextResponse(ca.certPem, {
-      status: 200,
-      headers: {
-        'Content-Type': 'application/x-x509-ca-cert',
-        'Content-Disposition': 'attachment; filename="awm-proxy-root-ca.crt"',
-        'Cache-Control': 'no-store',
-      },
-    });
-  }
+  try {
+    const { searchParams } = new URL(req.url);
+    if (searchParams.get('download') === 'ca') {
+      const ca = await ensureRootCa();
+      return new NextResponse(ca.certPem, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/x-x509-ca-cert',
+          'Content-Disposition': 'attachment; filename="awm-proxy-root-ca.crt"',
+          ...noStoreHeaders,
+        },
+      });
+    }
 
-  const status = await getProxyStatus();
-  return NextResponse.json(status);
+    const status = await getProxyStatus();
+    return NextResponse.json(status, { headers: noStoreHeaders });
+  } catch (err) {
+    return NextResponse.json(
+      { error: toSafePublicError(err, 'Proxy status is unavailable', 'proxy_status_error') },
+      { status: 503, headers: noStoreHeaders }
+    );
+  }
 }
 
 export async function POST(req: NextRequest) {

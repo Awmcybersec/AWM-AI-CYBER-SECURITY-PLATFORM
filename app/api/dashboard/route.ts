@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { getDb } from '@/lib/db';
+import { redactSensitiveData } from '@/lib/security/redaction';
 import { filterTenantRows, getTenantScope, hasPermission } from '@/lib/tenant/rbac';
 
 export async function GET(req: NextRequest) {
@@ -64,14 +65,14 @@ export async function GET(req: NextRequest) {
 
   const totalFindings = Object.values(severities).reduce((a, b) => a + b, 0);
 
-  const recentScans = orgScans.slice(0, 8);
-  const recentFindings = orgFindings.slice(0, 8);
+  const recentScans = redactSensitiveData(orgScans.slice(0, 8), { includePersonalData: true });
+  const recentFindings = redactSensitiveData(orgFindings.slice(0, 8), { includePersonalData: true });
 
   const engines = db
     .prepare('SELECT engine_id, name, category, status, last_execution_at, last_test_status FROM engine_health ORDER BY name ASC')
     .all();
 
-  const recentAudit = hasPermission(auth.ctx.user, 'access_audit_logs')
+  const rawRecentAudit = hasPermission(auth.ctx.user, 'access_audit_logs')
     ? filterTenantRows(
         auth.ctx.user,
         db
@@ -79,6 +80,7 @@ export async function GET(req: NextRequest) {
           .all(organizationId) as Array<{ organization_id?: string | null; department_id?: string | null }>
       ).slice(0, 10)
     : [];
+  const recentAudit = redactSensitiveData(rawRecentAudit, { includePersonalData: true });
 
   const trendMap = new Map<string, { day: string; critical: number; high: number; medium: number; low: number }>();
   for (const f of orgFindings) {
@@ -132,5 +134,5 @@ export async function GET(req: NextRequest) {
     trends,
     engineCoverage,
     aiProviders,
-  });
+  }, { headers: { 'Cache-Control': 'no-store, private' } });
 }

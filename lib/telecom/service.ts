@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import { getDb } from '@/lib/db';
 import { writeAuditLog } from '@/lib/platform/jobs';
+import {
+  decryptProviderSecret,
+  encryptProviderSecret,
+  getAwmSecretKeyStatus,
+} from '@/lib/security/secret-keyring';
 import { validateUrlSafety } from '@/lib/security/scope';
 import {
   canAccessTenantResource,
@@ -18,108 +23,24 @@ import type {
 export const TELECOM_UNCONFIGURED_BANNER =
   'BLOCKED — AUTHORIZED TELECOM PROVIDER INTEGRATION NOT CONFIGURED.';
 
+export { decryptProviderSecret, encryptProviderSecret };
+
 const DISALLOWED_TELECOM_PATTERNS = [
   /\b(clone|cloning|duplicate\s+sim|sim\s*swap|imsi\s*catcher|stingray)\b/i,
   /\b(ss7|diameter|sigtran|map\s+exploit|intercept\s+call|wiretap|sms\s+intercept)\b/i,
   /\b(covert\s+track|unauthorized\s+location|spoof\s+caller|spoof\s+imei)\b/i,
 ];
 
-function getActiveSecretKeyVersion(): number {
-  const parsed = Number.parseInt(process.env.AWM_SECRET_KEY_VERSION || '1', 10);
-  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
-}
-
-function parseSecretKeyMaterial(raw?: string | null): Buffer | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
-    return Buffer.from(trimmed, 'hex');
-  }
-  if (/^[A-Za-z0-9+/]{43,}={0,2}$/.test(trimmed)) {
-    const decoded = Buffer.from(trimmed, 'base64');
-    if (decoded.length === 32) return decoded;
-  }
-  if (Buffer.byteLength(trimmed, 'utf8') >= 32) {
-    return crypto.createHash('sha256').update(trimmed, 'utf8').digest();
-  }
-  return null;
-}
-
-function resolveKeyForVersion(version: number): Buffer | null {
-  const activeVersion = getActiveSecretKeyVersion();
-  const versionedEnv = process.env[`AWM_SECRET_KEY_V${version}`];
-  const parsedVersioned = parseSecretKeyMaterial(versionedEnv);
-  if (parsedVersioned) return parsedVersioned;
-
-  if (version === activeVersion) {
-    return parseSecretKeyMaterial(process.env.AWM_SECRET_KEY);
-  }
-
-  if (version === 1 && process.env[`AWM_SECRET_KEY_V${activeVersion}`]) {
-    return parseSecretKeyMaterial(process.env.AWM_SECRET_KEY);
-  }
-
-  return null;
-}
-
 export function getTelecomKeyStatus(): { configured: boolean; activeVersion: number; error?: string } {
-  const activeVersion = getActiveSecretKeyVersion();
-  const key = resolveKeyForVersion(activeVersion);
-  if (!key) {
-    return {
-      configured: false,
-      activeVersion,
-      error:
-        'NOT CONFIGURED (503): Server environment variable AWM_SECRET_KEY (>= 32 characters, 64-char hex, or 32-byte base64) is required before encrypting or rotating telecom credentials.',
-    };
-  }
-  return { configured: true, activeVersion };
-}
-
-export function encryptProviderSecret(plaintext: string): string {
-  const status = getTelecomKeyStatus();
-  const key = resolveKeyForVersion(status.activeVersion);
-  if (!status.configured || !key) {
-    throw new Error(`TELECOM_KEY_UNCONFIGURED: ${status.error}`);
-  }
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return JSON.stringify({
-    v: 1,
-    keyVersion: status.activeVersion,
-    alg: 'aes-256-gcm',
-    iv: iv.toString('hex'),
-    tag: tag.toString('hex'),
-    ciphertext: encrypted.toString('hex'),
-  });
-}
-
-export function decryptProviderSecret(encryptedJson: string, fallbackVersion = 1): string {
-  const parsed = JSON.parse(encryptedJson) as {
-    alg?: string;
-    keyVersion?: number;
-    iv?: string;
-    tag?: string;
-    ciphertext?: string;
-  };
-  if (parsed.alg !== 'aes-256-gcm' || !parsed.iv || !parsed.tag || !parsed.ciphertext) {
-    throw new Error('Malformed encrypted provider secret envelope.');
-  }
-  const keyVersion = Number.isFinite(Number(parsed.keyVersion)) ? Number(parsed.keyVersion) : fallbackVersion;
-  const key = resolveKeyForVersion(keyVersion);
-  if (!key) {
-    throw new Error(`TELECOM_KEY_UNCONFIGURED: Missing decryption key material for key version ${keyVersion}.`);
-  }
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(parsed.iv, 'hex'));
-  decipher.setAuthTag(Buffer.from(parsed.tag, 'hex'));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(parsed.ciphertext, 'hex')),
-    decipher.final(),
-  ]);
-  return decrypted.toString('utf8');
+  const status = getAwmSecretKeyStatus();
+  return status.configured
+    ? status
+    : {
+        ...status,
+        error: status.error?.startsWith('SECRET_KEY_VERSION_INVALID')
+          ? status.error
+          : 'NOT CONFIGURED (503): Server-side AWM_SECRET_KEY is required before encrypting or rotating telecom credentials.',
+      };
 }
 
 export function rotateTelecomSecrets(actor: UserRecord): {
@@ -127,6 +48,7 @@ export function rotateTelecomSecrets(actor: UserRecord): {
   skippedCount: number;
   activeVersion: number;
   failedIds: string[];
+  walCheckpointed: boolean;
 } {
   if (!hasPermission(actor, 'manage_credentials') && !hasPermission(actor, 'manage_integrations')) {
     throw new Error('Missing manage_credentials or manage_integrations permission to rotate telecom secrets.');
@@ -162,6 +84,13 @@ export function rotateTelecomSecrets(actor: UserRecord): {
   let skippedCount = 0;
   const failedIds: string[] = [];
   const now = new Date().toISOString();
+  const proxyColumns = [
+    'url',
+    'headers_json',
+    'body',
+    'response_headers_json',
+    'response_body',
+  ] as const;
 
   db.exec('BEGIN IMMEDIATE;');
   try {
@@ -176,11 +105,115 @@ export function rotateTelecomSecrets(actor: UserRecord): {
       try {
         const plaintext = decryptProviderSecret(row.encrypted_secret_json, row.key_version || 1);
         const reEncrypted = encryptProviderSecret(plaintext);
+        if (decryptProviderSecret(reEncrypted) !== plaintext) {
+          throw new Error('Secret read-back verification failed.');
+        }
         updateStmt.run(reEncrypted, keyStatus.activeVersion, now, row.id);
         rotatedCount++;
       } catch {
-        failedIds.push(row.id);
+        failedIds.push(`provider_integration:${row.id}`);
         skippedCount++;
+      }
+    }
+
+    const connectorRows = (
+      isSuper
+        ? db
+            .prepare(
+              `SELECT id, encrypted_secret_json FROM cp_connectors
+               WHERE has_credentials = 1 AND encrypted_secret_json IS NOT NULL`
+            )
+            .all()
+        : db
+            .prepare(
+              `SELECT id, encrypted_secret_json FROM cp_connectors
+               WHERE organization_id = ? AND has_credentials = 1 AND encrypted_secret_json IS NOT NULL`
+            )
+            .all(orgId)
+    ) as Array<{ id: string; encrypted_secret_json: string }>;
+    const updateConnectorStmt = db.prepare(
+      'UPDATE cp_connectors SET encrypted_secret_json = ?, updated_at = ? WHERE id = ?'
+    );
+    for (const row of connectorRows) {
+      try {
+        const plaintext = decryptProviderSecret(row.encrypted_secret_json);
+        const reEncrypted = encryptProviderSecret(plaintext);
+        if (decryptProviderSecret(reEncrypted) !== plaintext) {
+          throw new Error('Protection connector read-back verification failed.');
+        }
+        updateConnectorStmt.run(reEncrypted, now, row.id);
+        rotatedCount++;
+      } catch {
+        failedIds.push(`cp_connector:${row.id}`);
+        skippedCount++;
+      }
+    }
+
+    if (isSuper) {
+      const queueRows = db
+        .prepare(
+          `SELECT id, url, headers_json, body, response_headers_json, response_body
+           FROM proxy_queue`
+        )
+        .all() as Array<Record<string, string | null> & { id: string }>;
+      for (const row of queueRows) {
+        try {
+          const replacements = proxyColumns.map((column) => {
+            const stored = row[column];
+            if (stored === null) return null;
+            const plaintext = stored.startsWith('AWM-PQ:v1:')
+              ? decryptProviderSecret(stored.slice('AWM-PQ:v1:'.length))
+              : stored;
+            const encrypted = `AWM-PQ:v1:${encryptProviderSecret(plaintext)}`;
+            if (decryptProviderSecret(encrypted.slice('AWM-PQ:v1:'.length)) !== plaintext) {
+              throw new Error('Proxy queue read-back verification failed.');
+            }
+            return encrypted;
+          });
+          db.prepare(
+            `UPDATE proxy_queue
+             SET url = ?, headers_json = ?, body = ?, response_headers_json = ?, response_body = ?
+             WHERE id = ?`
+          ).run(...replacements, row.id);
+          rotatedCount++;
+        } catch {
+          failedIds.push(`proxy_queue:${row.id}`);
+          skippedCount++;
+        }
+      }
+
+      const rootCaRow = db
+        .prepare("SELECT value_json FROM platform_settings WHERE key = 'proxy_root_ca'")
+        .get() as { value_json: string } | undefined;
+      if (rootCaRow) {
+        try {
+          const ca = JSON.parse(rootCaRow.value_json) as {
+            keyPem?: string;
+            privateKeyEncrypted?: boolean;
+            [key: string]: unknown;
+          };
+          if (typeof ca.keyPem !== 'string' || ca.keyPem.length === 0) {
+            throw new Error('Stored proxy Root CA private key is missing.');
+          }
+          const plaintext = ca.privateKeyEncrypted
+            ? decryptProviderSecret(ca.keyPem)
+            : ca.keyPem;
+          const encrypted = encryptProviderSecret(plaintext);
+          if (decryptProviderSecret(encrypted) !== plaintext) {
+            throw new Error('Proxy Root CA read-back verification failed.');
+          }
+          db.prepare(
+            `UPDATE platform_settings SET value_json = ?, updated_at = ?
+             WHERE key = 'proxy_root_ca'`
+          ).run(
+            JSON.stringify({ ...ca, keyPem: encrypted, privateKeyEncrypted: true }),
+            now
+          );
+          rotatedCount++;
+        } catch {
+          failedIds.push('platform_settings:proxy_root_ca');
+          skippedCount++;
+        }
       }
     }
     db.exec('COMMIT;');
@@ -189,18 +222,40 @@ export function rotateTelecomSecrets(actor: UserRecord): {
     throw err;
   }
 
+  let walCheckpointed = false;
+  try {
+    const checkpoint = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as
+      | { busy?: number; log?: number; checkpointed?: number }
+      | undefined;
+    walCheckpointed = checkpoint?.busy === 0;
+  } catch {
+    failedIds.push('sqlite:wal_checkpoint');
+  }
+
   writeAuditLog({
     userId: actor.id,
     userEmail: actor.email,
     organizationId: orgId,
     departmentId: actor.department_id ?? null,
-    action: 'TELECOM_SECRETS_ROTATED',
-    resourceType: 'provider_integration',
+    action: 'PLATFORM_SECRETS_ROTATED',
+    resourceType: 'encrypted_secret',
     resourceId: isSuper ? 'platform' : orgId,
-    details: { rotatedCount, skippedCount, activeVersion: keyStatus.activeVersion, failedIds },
+    details: {
+      rotatedCount,
+      skippedCount,
+      activeVersion: keyStatus.activeVersion,
+      failedIds,
+      walCheckpointed,
+    },
   });
 
-  return { rotatedCount, skippedCount, activeVersion: keyStatus.activeVersion, failedIds };
+  return {
+    rotatedCount,
+    skippedCount,
+    activeVersion: keyStatus.activeVersion,
+    failedIds,
+    walCheckpointed,
+  };
 }
 
 export function validateTelecomRequestPolicy(input: {

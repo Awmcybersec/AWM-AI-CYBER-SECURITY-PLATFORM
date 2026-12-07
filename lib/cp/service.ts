@@ -6,9 +6,8 @@ import {
   validateResolvedAddressSafety,
   validateUrlSafety,
 } from '@/lib/security/scope';
+import { decryptProviderSecret, encryptProviderSecret } from '@/lib/security/secret-keyring';
 import {
-  decryptProviderSecret,
-  encryptProviderSecret,
   getTelecomKeyStatus,
 } from '@/lib/telecom/service';
 import {
@@ -1296,7 +1295,7 @@ export async function testCpConnector(user: UserRecord, connectorId: string): Pr
       signal: AbortSignal.timeout(4500),
       redirect: 'manual',
     });
-    const nextStatus = res.status >= 200 && res.status < 400 ? 'CONNECTED' : 'ERROR';
+    const nextStatus = res.status >= 200 && res.status < 300 ? 'CONNECTED' : 'ERROR';
     const nextErr = nextStatus === 'CONNECTED' ? null : `HTTP ${res.status} returned by connector endpoint`;
     db.prepare('UPDATE cp_connectors SET status = ?, last_checked_at = ?, last_error = ?, updated_at = ? WHERE id = ?')
       .run(nextStatus, now, nextErr, now, conn.id);
@@ -1397,6 +1396,27 @@ const HIGH_RISK_ACTIONS = new Set<CpResponseActionType>([
   'waf_virtual_patch',
   'backup_snapshot_lock',
   'revoke_user_session',
+]);
+
+const REVERSIBLE_LOCAL_POLICY_ACTIONS = new Set<CpResponseActionType>([
+  'block_ip',
+  'rate_limit_endpoint',
+  'quarantine_process_notice',
+  'isolate_host',
+  'quarantine_email_rule',
+  'dns_sinkhole_blocklist',
+  'waf_virtual_patch',
+]);
+
+const CONTAINMENT_ACTIONS = new Set<CpResponseActionType>([
+  'block_ip',
+  'rate_limit_endpoint',
+  'quarantine_process_notice',
+  'isolate_host',
+  'revoke_user_session',
+  'quarantine_email_rule',
+  'dns_sinkhole_blocklist',
+  'waf_virtual_patch',
 ]);
 
 function mapConnectorForAction(actionType: CpResponseActionType): CpConnectorType | null {
@@ -1532,6 +1552,10 @@ export async function decideCpResponseAction(
   const access = canAccessTenantResource(user, { organization_id: action.organization_id, department_id: action.department_id });
   if (!access.allowed) throw new Error(access.reason || 'Access denied.');
 
+  if (action.approval_status !== 'pending_approval' || action.execution_status !== 'pending') {
+    throw new Error('Response action is no longer awaiting approval.');
+  }
+
   const now = new Date().toISOString();
   db.prepare(`
     UPDATE cp_response_actions
@@ -1567,6 +1591,10 @@ export async function executeCpResponseAction(user: UserRecord, actionId: string
   const access = canAccessTenantResource(user, { organization_id: action.organization_id, department_id: action.department_id });
   if (!access.allowed) throw new Error(access.reason || 'Access denied.');
 
+  if (action.execution_status !== 'pending') {
+    throw new Error('Response action has already reached a final execution state.');
+  }
+
   if (action.approval_status !== 'approved' && action.approval_status !== 'auto_approved') {
     throw new Error('Response action cannot execute before human or policy approval.');
   }
@@ -1592,6 +1620,11 @@ export async function executeCpResponseAction(user: UserRecord, actionId: string
     } else {
       usedConnectorId = conn.id;
       try {
+        const allowLocalFixture = isLocalFixtureUrl(conn.endpoint_url);
+        const dnsSafe = await validateResolvedAddressSafety(conn.endpoint_url, { allowLocalFixture });
+        if (!dnsSafe.safe) {
+          throw new Error(dnsSafe.error || 'Connector endpoint failed address safety validation.');
+        }
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (conn.encrypted_secret_json) {
           headers.Authorization = `Bearer ${decryptProviderSecret(conn.encrypted_secret_json)}`;
@@ -1609,8 +1642,20 @@ export async function executeCpResponseAction(user: UserRecord, actionId: string
           redirect: 'manual',
         });
         if (res.status >= 200 && res.status < 300) {
-          execStatus = 'executed';
-          resultNotes = `Dispatched ${action.action_type} via connected ${conn.name} (HTTP ${res.status}).`;
+          const confirmation = await res.json().catch(() => null) as
+            | { actionId?: unknown; actionType?: unknown; status?: unknown }
+            | null;
+          if (
+            confirmation?.actionId === action.id &&
+            confirmation.actionType === action.action_type &&
+            confirmation.status === 'executed'
+          ) {
+            execStatus = 'executed';
+            resultNotes = `Connector ${conn.name} confirmed execution of ${action.action_type} (HTTP ${res.status}).`;
+          } else {
+            execStatus = 'failed';
+            resultNotes = `Connector ${conn.name} returned HTTP ${res.status} without a matching execution confirmation.`;
+          }
         } else {
           execStatus = 'failed';
           resultNotes = `Connector ${conn.name} returned HTTP ${res.status}.`;
@@ -1625,24 +1670,51 @@ export async function executeCpResponseAction(user: UserRecord, actionId: string
       const del = db
         .prepare(
           `DELETE FROM sessions
-           WHERE user_id IN (SELECT id FROM users WHERE email = ? AND organization_id = ?)`
+           WHERE user_id IN (SELECT id FROM users WHERE lower(email) = lower(?) AND organization_id = ?)`
         )
         .run(action.target_entity, action.organization_id);
       resultNotes = `Executed local session revocation for ${action.target_entity} (${Number(del.changes || 0)} active session(s) terminated).`;
-    } else if (action.action_type === 'backup_snapshot_lock' && action.asset_id) {
-      db.prepare("UPDATE cp_recovery_plans SET verification_status = 'IN_PROGRESS', updated_at = ? WHERE asset_id = ?")
-        .run(now, action.asset_id);
-      resultNotes = `Marked recovery snapshot lock & restoration verification in progress for asset ${action.asset_id}.`;
+    } else if (action.action_type === 'backup_snapshot_lock') {
+      if (!action.asset_id) {
+        execStatus = 'failed';
+        resultNotes = 'A protected asset is required to mark a recovery snapshot action in progress.';
+      } else {
+        const updated = db.prepare("UPDATE cp_recovery_plans SET verification_status = 'IN_PROGRESS', updated_at = ? WHERE asset_id = ?")
+          .run(now, action.asset_id);
+        if (Number(updated.changes || 0) === 0) {
+          execStatus = 'failed';
+          resultNotes = `No recovery plan exists for asset ${action.asset_id}; no snapshot action was recorded.`;
+        } else {
+          resultNotes = `Marked recovery snapshot lock & restoration verification in progress for asset ${action.asset_id}.`;
+        }
+      }
+    } else if (action.action_type === 'notify_owner') {
+      const owner = db.prepare(
+        'SELECT id FROM users WHERE lower(email) = lower(?) AND organization_id = ?'
+      ).get(action.target_entity, action.organization_id) as { id: string } | undefined;
+      if (!owner) {
+        execStatus = 'failed';
+        resultNotes = `No in-tenant account was found for ${action.target_entity}; no notification was created.`;
+      } else {
+        addNotification({
+          title: 'Cyber Protection response notification',
+          message: action.reason,
+          severity: action.risk_level,
+          linkView: 'cyber-protection',
+          organizationId: action.organization_id,
+          departmentId: action.department_id,
+          userId: owner.id,
+        });
+        resultNotes = `Created an in-app notification for ${action.target_entity}. No email or external notification was sent.`;
+      }
     } else {
       const key = `cp_blocked_entities:${action.organization_id}`;
       const existing = db.prepare('SELECT value_json FROM platform_settings WHERE key = ?').get(key) as { value_json: string } | undefined;
       const list = existing ? (JSON.parse(existing.value_json) as Array<{ actionId: string; type: string; entity: string; createdAt: string }>) : [];
-      if (!list.some((x) => x.entity === action.target_entity && x.type === action.action_type)) {
-        list.push({ actionId: action.id, type: action.action_type, entity: action.target_entity, createdAt: now });
-      }
+      list.push({ actionId: action.id, type: action.action_type, entity: action.target_entity, createdAt: now });
       db.prepare('INSERT OR REPLACE INTO platform_settings (key, value_json, updated_at) VALUES (?, ?, ?)')
         .run(key, JSON.stringify(list), now);
-      resultNotes = `Controlled local enforcement recorded: ${action.action_type} -> ${action.target_entity} added to tenant protection blocklist.`;
+      resultNotes = `Recorded ${action.action_type} -> ${action.target_entity} in the tenant-scoped AWM policy list only. This does not enforce a host, firewall, endpoint, or network control.`;
     }
   }
 
@@ -1652,7 +1724,12 @@ export async function executeCpResponseAction(user: UserRecord, actionId: string
     WHERE id = ?
   `).run(execStatus, usedConnectorId, resultNotes, now, action.id);
 
-  if (action.incident_id && execStatus === 'executed') {
+  const performedContainment =
+    execStatus === 'executed' &&
+    CONTAINMENT_ACTIONS.has(action.action_type) &&
+    (action.execution_mode === 'external_connector' ||
+      (action.execution_mode === 'controlled_local' && action.action_type === 'revoke_user_session'));
+  if (action.incident_id && performedContainment) {
     db.prepare(`
       UPDATE cp_incidents
       SET lifecycle_stage = CASE WHEN lifecycle_stage IN ('DETECTED','TELEMETRY_VERIFIED','TRIAGED','AI_EXPLAINED','HUMAN_APPROVED') THEN 'CONTAINED' ELSE lifecycle_stage END,
@@ -1687,13 +1764,24 @@ export function rollbackCpResponseAction(user: UserRecord, actionId: string): Cp
   const access = canAccessTenantResource(user, { organization_id: action.organization_id, department_id: action.department_id });
   if (!access.allowed) throw new Error(access.reason || 'Access denied.');
 
+  if (
+    action.execution_status !== 'executed' ||
+    action.execution_mode !== 'controlled_local' ||
+    !REVERSIBLE_LOCAL_POLICY_ACTIONS.has(action.action_type)
+  ) {
+    throw new Error('This response action has no reversible local policy entry.');
+  }
+
   const now = new Date().toISOString();
   const key = `cp_blocked_entities:${action.organization_id}`;
   const existing = db.prepare('SELECT value_json FROM platform_settings WHERE key = ?').get(key) as { value_json: string } | undefined;
-  if (existing) {
-    const list = (JSON.parse(existing.value_json) as Array<{ actionId: string }>).filter((x) => x.actionId !== action.id);
-    db.prepare('INSERT OR REPLACE INTO platform_settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(key, JSON.stringify(list), now);
+  if (!existing) throw new Error('No local policy entry exists for this response action.');
+  const list = JSON.parse(existing.value_json) as Array<{ actionId: string }>;
+  if (!list.some((entry) => entry.actionId === action.id)) {
+    throw new Error('No local policy entry exists for this response action.');
   }
+  const remaining = list.filter((entry) => entry.actionId !== action.id);
+  db.prepare('INSERT OR REPLACE INTO platform_settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(key, JSON.stringify(remaining), now);
 
   db.prepare(`
     UPDATE cp_response_actions

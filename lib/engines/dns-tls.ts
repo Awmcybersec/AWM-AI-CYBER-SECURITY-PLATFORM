@@ -151,6 +151,9 @@ export async function runDnsTlsAnalysis(params: {
 }> {
   const cleanHost = params.targetHost.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].trim();
   const port = params.port ?? 443;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('DNS/TLS port must be an integer between 1 and 65535.');
+  }
 
   const scope = validateExecutionScope({
     target: cleanHost,

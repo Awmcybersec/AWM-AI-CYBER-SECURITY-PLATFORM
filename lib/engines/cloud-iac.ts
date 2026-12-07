@@ -3,9 +3,12 @@ import {
   completeScanJob,
   createScanJob,
   failScanJob,
+  isScanCancelled,
   recordEvidence,
   recordFinding,
+  registerScanAbortController,
   updateEngineHealth,
+  unregisterScanAbortController,
 } from '@/lib/platform/jobs';
 import type { Severity } from '@/lib/types';
 
@@ -228,6 +231,10 @@ export function runCloudIacAnalysis(params: {
   });
 
   try {
+    const controller = registerScanAbortController(scanId);
+    if (controller.signal.aborted || isScanCancelled(scanId)) {
+      throw new Error('Cloud/IaC analysis cancelled or timed out.');
+    }
     let issues: IacIssue[] = [];
     if (params.iacFormat === 'terraform' || (params.iacFormat === 'auto' && /resource\s+"[a-z0-9_]+"/i.test(params.content))) {
       issues = [...issues, ...analyzeTerraform(params.content)];
@@ -273,6 +280,7 @@ export function runCloudIacAnalysis(params: {
       });
     }
 
+    unregisterScanAbortController(scanId);
     completeScanJob(scanId);
     updateEngineHealth({
       engineId: 'cloud_iac',
@@ -283,6 +291,7 @@ export function runCloudIacAnalysis(params: {
     return { scanId, issues };
   } catch (err) {
     failScanJob(scanId, err instanceof Error ? err.message : 'IaC analysis failed');
+    unregisterScanAbortController(scanId);
     throw err;
   }
 }

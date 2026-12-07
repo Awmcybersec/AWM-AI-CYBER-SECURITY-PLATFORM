@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { getDb } from '@/lib/db';
 import { addNotification, writeAuditLog } from '@/lib/platform/jobs';
+import { redactSensitiveData, redactSensitiveText } from '@/lib/security/redaction';
 import type {
   AssetRecord,
   Severity,
@@ -190,7 +191,12 @@ export function createSocIncident(params: {
 
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  const built = buildIncidentTimeline({ alertIds: params.alertIds, organizationId: effOrgId });
+  const built = redactSensitiveData(
+    buildIncidentTimeline({ alertIds: params.alertIds, organizationId: effOrgId }),
+    { includePersonalData: true }
+  );
+  const title = redactSensitiveText(params.title, { includePersonalData: true });
+  const summary = redactSensitiveText(params.summary, { includePersonalData: true });
 
   db.prepare(`
     INSERT INTO soc_incidents (
@@ -203,8 +209,8 @@ export function createSocIncident(params: {
     id,
     effOrgId,
     effDeptId,
-    params.title,
-    params.summary,
+    title,
+    summary,
     params.severity,
     computeSeverityPriority(params.severity),
     params.assignedTo ?? null,
@@ -249,11 +255,14 @@ export function refreshIncidentTimeline(incidentId: string, organizationId?: str
     throw new Error('Cross-organization tenant isolation blocks access to this incident.');
   }
   const alertIds = JSON.parse(inc.alert_ids_json || '[]') as string[];
-  const built = buildIncidentTimeline({
-    alertIds,
-    incidentId,
-    organizationId: inc.organization_id || organizationId,
-  });
+  const built = redactSensitiveData(
+    buildIncidentTimeline({
+      alertIds,
+      incidentId,
+      organizationId: inc.organization_id || organizationId,
+    }),
+    { includePersonalData: true }
+  );
   const now = new Date().toISOString();
 
   db.prepare(`

@@ -17,7 +17,6 @@ const TEST_PORT = 3005;
 const BASE = `http://127.0.0.1:${TEST_PORT}`;
 const RUN_ID = Date.now();
 const DB_PATH = `/tmp/awm-phase2-verify-${RUN_ID}.db`;
-const BACKUP_CHECK_PATH = `/tmp/awm-phase2-backup-${RUN_ID}.db`;
 
 function wait(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -49,6 +48,8 @@ function startStandaloneServer() {
   env.PORT = String(TEST_PORT);
   env.HOSTNAME = '127.0.0.1';
   env.AWM_DB_PATH = DB_PATH;
+  env.AWM_SECRET_KEY = 'awm-phase2-verify-secret-key-for-32-bytes!';
+  env.AWM_SECRET_KEY_VERSION = '1';
   env.GEMINI_API_KEY = '';
   delete env.AWM_ADMIN_PASSCODE;
 
@@ -124,7 +125,13 @@ async function createSelfSignedLocalServer() {
 
   const server = https.createServer({ key, cert }, (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, tlsMitmTarget: 'verified', path: req.url }));
+    res.end(JSON.stringify({
+      ok: true,
+      tlsMitmTarget: 'verified',
+      apiToken: 'proxy-secret-fixture-only',
+      echoApiKey: req.headers['x-api-key'] || '',
+      path: req.url,
+    }));
   });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -136,7 +143,7 @@ async function createSelfSignedLocalServer() {
   };
 }
 
-function sendViaHttpProxy(proxyPort, targetUrl) {
+function sendViaHttpProxy(proxyPort, targetUrl, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     const r = http.request(
       {
@@ -144,7 +151,7 @@ function sendViaHttpProxy(proxyPort, targetUrl) {
         port: proxyPort,
         method: 'GET',
         path: targetUrl,
-        headers: { Host: new URL(targetUrl).host },
+        headers: { Host: new URL(targetUrl).host, ...extraHeaders },
       },
       (res) => {
         const chunks = [];
@@ -204,6 +211,7 @@ async function run() {
 
     let adminToken = '';
     let viewerToken = '';
+    let secondaryTenantId = '';
 
     await record('1. Liveness /api/health minimalism & security headers', async () => {
       const h = await req('/api/health');
@@ -256,14 +264,136 @@ async function run() {
       assert.equal(vLogin.status, 200);
       viewerToken = vLogin.json.token;
 
+      const newTenant = await req('/api/tenants', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          action: 'create_organization',
+          name: 'Encrypted Backup Isolation Fixture',
+          category: 'enterprise',
+          deploymentMode: 'on_premises',
+        }),
+      });
+      assert.equal(newTenant.status, 201, newTenant.text);
+      secondaryTenantId = newTenant.json.organization.id;
+      const verifiedTenant = await req('/api/tenants', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          action: 'verify_organization',
+          organizationId: secondaryTenantId,
+          decision: 'verified',
+          note: 'Synthetic tenant for backup access-control acceptance',
+        }),
+      });
+      assert.equal(verifiedTenant.status, 200, verifiedTenant.text);
+
+      const wrongTenantAdmin = await req('/api/admin/users', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          email: 'legacy-admin@awm.security',
+          name: 'Legacy Tenant Administrator',
+          role: 'admin',
+          organizationId: secondaryTenantId,
+          password: 'LegacyTenantPhase2Password!',
+        }),
+      });
+      assert.equal(wrongTenantAdmin.status, 200, wrongTenantAdmin.text);
+      const wrongTenantLogin = await req('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'legacy-admin@awm.security',
+          password: 'LegacyTenantPhase2Password!',
+        }),
+      });
+      assert.equal(wrongTenantLogin.status, 200, wrongTenantLogin.text);
+
       // RBAC checks
       assert.equal((await req('/api/admin/backup', { headers: authHeaders(viewerToken) })).status, 403);
+      assert.equal(
+        (
+          await req('/api/admin/backup/restore-verify', {
+            method: 'POST',
+            headers: authHeaders(viewerToken, { 'Content-Type': 'application/vnd.awm.encrypted-backup' }),
+            body: Buffer.from('not-a-backup'),
+          })
+        ).status,
+        403
+      );
+      assert.equal(
+        (await req('/api/admin/backup', { headers: authHeaders(wrongTenantLogin.json.token) })).status,
+        403,
+        'An administrator in a non-platform tenant must not export the full database'
+      );
+      assert.equal(
+        (
+          await req('/api/admin/backup/restore-verify', {
+            method: 'POST',
+            headers: authHeaders(wrongTenantLogin.json.token, {
+              'Content-Type': 'application/vnd.awm.encrypted-backup',
+            }),
+            body: Buffer.from('not-a-backup'),
+          })
+        ).status,
+        403,
+        'An administrator in a non-platform tenant must not verify a full database restore'
+      );
       assert.equal(
         (
           await req('/api/engines/web/proxy', {
             method: 'POST',
             headers: authHeaders(viewerToken),
             body: JSON.stringify({ action: 'start', port: 0 }),
+          })
+        ).status,
+        403
+      );
+      const unknownEngineHealth = await req('/api/engines/health', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({ engineId: 'not_a_registered_engine' }),
+      });
+      assert.equal(unknownEngineHealth.status, 400);
+
+      const nonexistentAssetSast = await req('/api/engines/sast', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          assetId: 'asset-does-not-exist',
+          files: [{ filename: 'scope-regression.js', content: 'eval(userInput)' }],
+        }),
+      });
+      assert.equal(nonexistentAssetSast.status, 403);
+
+      const nonexistentRuntimeNetwork = await req('/api/engines/network', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          runtimeId: 'runtime-does-not-exist',
+          targetHost: '127.0.0.1',
+          profile: 'quick',
+          assetId: 'asset-local-fixture',
+        }),
+      });
+      assert.equal(nonexistentRuntimeNetwork.status, 403);
+      assert.equal(
+        (
+          await req('/api/engines/password-audit', {
+            method: 'POST',
+            headers: authHeaders(viewerToken),
+            body: JSON.stringify({ action: 'identify_and_policy', hashes: ['not-a-hash'] }),
+          })
+        ).status,
+        403
+      );
+      assert.equal(
+        (
+          await req('/api/engines/exploitation', {
+            method: 'POST',
+            headers: authHeaders(viewerToken),
+            body: JSON.stringify({ moduleId: 'awm-val-backup-exposure-verify' }),
           })
         ).status,
         403
@@ -275,7 +405,7 @@ async function run() {
       const ah = await req('/api/health', { headers: authHeaders(adminToken) });
       assert.equal(ah.json.dbIntegrity, 'ok');
       assert.ok(ah.json.schemaVersion >= 5, `Expected schemaVersion >= 5, got ${ah.json.schemaVersion}`);
-      assert.ok(ah.json.registeredEngines >= 19, `Expected >= 19 registeredEngines, got ${ah.json.registeredEngines}`);
+      assert.ok(ah.json.registeredEngines >= 22, `Expected >= 22 registeredEngines, got ${ah.json.registeredEngines}`);
 
       // Login brute-force rate limit (16 failed attempts from attacker IP -> 429)
       let got429 = false;
@@ -460,7 +590,7 @@ async function run() {
       return 'All SSRF, cross-approval, template escape, ReDoS, traversal, and ZIP bomb checks blocked';
     });
 
-    await record('5. Independent Execution + Negative Inputs across all 19 Engines & Direct SQLite Checks', async () => {
+    await record('5. All 21 Non-IoT Engine Fixture Runs, Selected Negative Inputs & Direct SQLite Checks', async () => {
       // Negative input checks on static & active engines
       assert.equal((await req('/api/engines/jwt', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ token: 'not-a-jwt' }) })).status, 400);
       assert.equal((await req('/api/engines/sast', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ files: [] }) })).status, 400);
@@ -468,8 +598,32 @@ async function run() {
       assert.equal((await req('/api/engines/container', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ dockerfileContent: '   ' }) })).status, 400);
       assert.equal((await req('/api/engines/cloud-iac', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ content: '' }) })).status, 400);
       assert.equal((await req('/api/engines/websocket', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ wsUrl: 'http://not-ws' }) })).status, 400);
+      assert.equal((await req('/api/engines/password-audit', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ action: 'runtime_crack', tool: 'john', hashes: [] }) })).status, 400);
+      const noHashcatAudit = await req('/api/engines/password-audit', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({ action: 'runtime_crack', tool: 'hashcat', hashes: ['a'.repeat(64)] }),
+      });
+      assert.equal(noHashcatAudit.status, 400);
+      assert.match(noHashcatAudit.text, /not implemented/i);
+      assert.equal(
+        (await req('/api/engines/password-audit', {
+          method: 'POST',
+          headers: authHeaders(adminToken),
+          body: JSON.stringify({ action: 'identify_and_policy', hashes: [{ invalid: true }] }),
+        })).status,
+        400
+      );
+      assert.equal(
+        (await req('/api/engines/password-audit', {
+          method: 'POST',
+          headers: authHeaders(adminToken),
+          body: 'x'.repeat(1024 * 1024 + 1),
+        })).status,
+        413
+      );
 
-      // Execute all 19 positive fixtures
+      // Execute all previously covered engine fixtures.
       // 1. web_studio
       assert.equal((await req('/api/engines/web', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ action: 'scan', targetUrl: `${BASE}/api/fixtures/site` }) })).status, 200);
       assert.equal((await req('/api/engines/web', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ action: 'intruder', urlTemplate: `${BASE}/api/fixtures/site/§p§`, method: 'GET', payloads: ['admin', 'backup'], matchRegex: 'lab-admin|lab-backup' }) })).status, 200);
@@ -491,20 +645,52 @@ async function run() {
       assert.equal((await req('/api/engines/dns-tls', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ targetHost: 'localhost', port: TEST_PORT }) })).status, 200);
       // 9. api_security
       const openApiSpecText = (await req('/api/fixtures/api/openapi.json')).text;
-      assert.equal((await req('/api/engines/api-security', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ baseUrl: `${BASE}/api/fixtures/api`, openApiSpecText, graphqlEndpoint: `${BASE}/api/fixtures/api/graphql`, bolaTemplateUrl: `${BASE}/api/fixtures/api/users/102`, tokenA: 'Bearer u101', tokenB: 'Bearer u102' }) })).status, 200);
+      const apiSecurity = await req('/api/engines/api-security', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          baseUrl: `${BASE}/api/fixtures/api`,
+          openApiSpecText,
+          graphqlEndpoint: `${BASE}/api/fixtures/api/graphql`,
+          bolaTemplateUrl: `${BASE}/api/fixtures/api/users/102`,
+          tokenA: 'Bearer u101',
+          tokenB: 'Bearer u102',
+        }),
+      });
+      assert.equal(apiSecurity.status, 200, apiSecurity.text);
       // 10. auth_access
-      assert.equal((await req('/api/engines/auth-access', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ protectedAdminUrl: `${BASE}/api/fixtures/api/admin/config`, lowPrivilegeToken: 'Bearer user-token', highPrivilegeToken: 'Bearer admin-token' }) })).status, 200);
+      const authAccess = await req('/api/engines/auth-access', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          protectedAdminUrl: `${BASE}/api/fixtures/api/admin/config`,
+          lowPrivilegeToken: 'Bearer user-token',
+          highPrivilegeToken: 'Bearer admin-token',
+        }),
+      });
+      assert.equal(authAccess.status, 200, authAccess.text);
       // 11. jwt
       const b64u = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
-      assert.equal((await req('/api/engines/jwt', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ token: `${b64u({ alg: 'none', typ: 'JWT' })}.${b64u({ sub: '1', password: 'secret' })}.` }) })).status, 200);
+      const jwtSecretCanary = 'jwt-sensitive-claim-fixture-only';
+      const jwtResult = await req('/api/engines/jwt', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          token: `${b64u({ alg: 'none', typ: 'JWT' })}.${b64u({ sub: '1', password: jwtSecretCanary })}.`,
+        }),
+      });
+      assert.equal(jwtResult.status, 200, jwtResult.text);
+      assert.equal(jwtResult.json.payload.password, '[REDACTED]');
+      assert.equal(jwtResult.text.includes(jwtSecretCanary), false);
       // 12. sast
       assert.equal((await req('/api/engines/sast', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ files: [{ filename: 'app.js', content: 'function f(req){ return eval(req.query.q); }' }] }) })).status, 200);
       // 13. sca
       assert.equal((await req('/api/engines/sca', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ manifestType: 'npm', enableLiveOsv: false, manifestContent: JSON.stringify({ dependencies: { lodash: '4.17.15' } }) }) })).status, 200);
       // 14. secrets
-      const syntheticAws = ['AKIA', 'IOSFODNN7PHASE2'].join('');
+      const syntheticAws = ['AKIA', 'IOSFODNN7PHASE2A'].join('');
       const secRes = await req('/api/engines/secrets', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ files: [{ filename: '.env', content: `AWS_KEY=${syntheticAws}\n` }] }) });
       assert.equal(secRes.status, 200);
+      assert.ok(secRes.json.matches.length > 0, 'Valid synthetic AWS fixture must produce a secret finding.');
       assert.equal(secRes.text.includes(syntheticAws), false);
       // 15. container
       assert.equal((await req('/api/engines/container', { method: 'POST', headers: authHeaders(adminToken), body: JSON.stringify({ dockerfileContent: 'FROM alpine:latest\nUSER root\nEXPOSE 22\n' }) })).status, 200);
@@ -522,15 +708,282 @@ async function run() {
       assert.equal(oastRes.status, 200);
       assert.equal(oastRes.json.verified, true);
 
-      // Direct SQLite verification: confirm all 19 engines recorded execution + zero unmasked secrets
+      // 20. password_audit classification with synthetic-only credential material
+      const syntheticAuditWord = 'phase2-password-audit-fixture-only';
+      const syntheticAuditHash = crypto.createHash('sha256').update(syntheticAuditWord).digest('hex');
+      const policyCanary = 'POLICY-CANARY-NOT-FOR-PERSISTENCE-2026';
+      const passwordClassify = await req('/api/engines/password-audit', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          action: 'identify_and_policy',
+          hashes: [syntheticAuditHash],
+          policyCandidate: policyCanary,
+        }),
+      });
+      assert.equal(passwordClassify.status, 200, passwordClassify.text);
+      assert.equal(passwordClassify.json.classifications[0].inputPreview, '[REDACTED HASH]');
+      assert.equal(passwordClassify.text.includes(syntheticAuditHash), false);
+      assert.equal(passwordClassify.text.includes(policyCanary), false);
+
+      // The active local wordlist verifier requires an engine-specific approval.
+      const scansBeforePasswordApproval = await req('/api/scans?engine_id=password_audit', {
+        headers: authHeaders(adminToken),
+      });
+      const unapprovedPasswordCheck = await req('/api/engines/password-audit', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          action: 'verify_wordlist',
+          engagementId: 'engagement-local-lab',
+          assetId: 'asset-local-fixture',
+          hashes: [syntheticAuditHash],
+          wordlist: [syntheticAuditWord],
+        }),
+      });
+      assert.equal(unapprovedPasswordCheck.status, 400);
+      assert.match(unapprovedPasswordCheck.text, /Human Approval/i);
+      const scansAfterPasswordDenial = await req('/api/scans?engine_id=password_audit', {
+        headers: authHeaders(adminToken),
+      });
+      assert.equal(scansAfterPasswordDenial.json.scans.length, scansBeforePasswordApproval.json.scans.length);
+
+      const passwordApproval = await req('/api/approvals', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          asset_id: 'asset-local-fixture',
+          engine_id: 'password_audit',
+          scope_summary: 'Synthetic local password-audit fixture only',
+          justification: 'Verify the bounded local acceptance fixture.',
+          auto_approve_if_authorized_lead: true,
+        }),
+      });
+      assert.equal(passwordApproval.status, 200, passwordApproval.text);
+      assert.equal(passwordApproval.json.approval.status, 'approved');
+      const approvedPasswordCheck = await req('/api/engines/password-audit', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          action: 'verify_wordlist',
+          engagementId: 'engagement-local-lab',
+          assetId: 'asset-local-fixture',
+          approvalId: passwordApproval.json.approval.id,
+          hashes: [syntheticAuditHash],
+          wordlist: [syntheticAuditWord],
+        }),
+      });
+      assert.equal(approvedPasswordCheck.status, 200, approvedPasswordCheck.text);
+      assert.equal(approvedPasswordCheck.json.matches.length, 1);
+      assert.equal(approvedPasswordCheck.json.matches[0].maskedMatch, '[REDACTED]');
+      assert.equal(approvedPasswordCheck.text.includes(syntheticAuditHash), false);
+      assert.equal(approvedPasswordCheck.text.includes(syntheticAuditWord), false);
+
+      // 21. exploitation: local fixture only and engine-specific approval required
+      const exploitationTarget = `${BASE}/api/fixtures/site/backup`;
+      const unapprovedValidation = await req('/api/engines/exploitation', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          moduleId: 'awm-val-backup-exposure-verify',
+          engagementId: 'engagement-local-lab',
+          assetId: 'asset-local-fixture',
+          parameters: { targetUrl: exploitationTarget },
+        }),
+      });
+      assert.equal(unapprovedValidation.status, 400);
+      assert.match(unapprovedValidation.text, /Human Approval/i);
+      const invalidValidationModule = await req('/api/engines/exploitation', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          moduleId: 'not-a-validation-module',
+          engagementId: 'engagement-local-lab',
+          assetId: 'asset-local-fixture',
+          parameters: { targetUrl: exploitationTarget },
+        }),
+      });
+      assert.equal(invalidValidationModule.status, 400);
+
+      const exploitationApproval = await req('/api/approvals', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          asset_id: 'asset-local-fixture',
+          engine_id: 'exploitation',
+          scope_summary: 'Local fixture backup-path validation only',
+          justification: 'Verify a non-destructive local fixture check.',
+          auto_approve_if_authorized_lead: true,
+        }),
+      });
+      assert.equal(exploitationApproval.status, 200, exploitationApproval.text);
+      assert.equal(exploitationApproval.json.approval.status, 'approved');
+      const localValidation = await req('/api/engines/exploitation', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({
+          moduleId: 'awm-val-backup-exposure-verify',
+          engagementId: 'engagement-local-lab',
+          assetId: 'asset-local-fixture',
+          approvalId: exploitationApproval.json.approval.id,
+          parameters: { targetUrl: exploitationTarget },
+        }),
+      });
+      assert.equal(localValidation.status, 200, localValidation.text);
+      assert.ok(localValidation.json.scanId && localValidation.json.evidenceId);
+
+      // Direct SQLite verification: all 21 non-IoT engines retained their own completed scan evidence.
       const roDb = new DatabaseSync(DB_PATH, { readOnly: true });
-      const distinctEngines = roDb.prepare("SELECT COUNT(DISTINCT engine_id) as cnt FROM scan_jobs WHERE status = 'completed'").get();
-      assert.equal(distinctEngines.cnt, 19, `Expected all 19 engines with completed scan_jobs, got ${distinctEngines.cnt}`);
-      const unmaskedCheck = roDb.prepare("SELECT COUNT(*) as cnt FROM evidence WHERE content_json LIKE ? OR raw_excerpt LIKE ?").get(`%${syntheticAws}%`, `%${syntheticAws}%`);
-      assert.equal(unmaskedCheck.cnt, 0, 'Unmasked secret found in SQLite evidence table!');
+      const engineCoverage = roDb.prepare(`
+        SELECT s.engine_id,
+          COUNT(DISTINCT s.id) AS completed_scans,
+          COUNT(e.id) AS evidence_records,
+          SUM(CASE WHEN e.engine_id IS NOT NULL AND e.engine_id != s.engine_id THEN 1 ELSE 0 END) AS mismatched_evidence
+        FROM scan_jobs s
+        LEFT JOIN evidence e ON e.scan_id = s.id
+        WHERE s.status = 'completed'
+        GROUP BY s.engine_id
+      `).all();
+      assert.equal(engineCoverage.length, 21, `Expected all 21 non-IoT engines with completed scan_jobs, got ${engineCoverage.length}`);
+      const expectedNonIotEngines = [
+        'web_studio', 'dast', 'network', 'fuzzing', 'sqli', 'templates', 'recon', 'dns_tls',
+        'api_security', 'auth_access', 'jwt', 'sast', 'sca', 'secrets', 'container',
+        'cloud_iac', 'mobile', 'websocket', 'oast', 'password_audit', 'exploitation',
+      ];
+      assert.deepEqual(
+        engineCoverage.map((engine) => engine.engine_id).sort(),
+        expectedNonIotEngines.sort(),
+        'Every currently registered non-IoT engine must have an explicit completed fixture run.'
+      );
+      const missingEvidence = engineCoverage.filter((engine) => engine.evidence_records < engine.completed_scans);
+      assert.deepEqual(
+        missingEvidence.map((engine) => engine.engine_id),
+        [],
+        'Each completed engine scan must retain at least one evidence record.'
+      );
+      const mismatchedEvidence = engineCoverage.filter((engine) => engine.mismatched_evidence > 0);
+      assert.deepEqual(
+        mismatchedEvidence.map((engine) => engine.engine_id),
+        [],
+        'Evidence engine IDs must match their parent scan.'
+      );
+      const findingSummary = roDb.prepare(`
+        SELECT COUNT(*) AS count,
+          COUNT(DISTINCT engine_id) AS engine_count,
+          SUM(CASE WHEN scan_id IN (SELECT id FROM scan_jobs WHERE status = 'completed') THEN 0 ELSE 1 END) AS detached_count
+        FROM findings
+      `).get();
+      assert.ok(findingSummary.count > 0, 'Positive fixtures must persist findings.');
+      assert.ok(findingSummary.engine_count > 0, 'Persisted findings must retain engine attribution.');
+      assert.equal(findingSummary.detached_count, 0, 'Findings must link to completed scans.');
+      const unmaskedCheck = roDb.prepare(`
+        SELECT COUNT(*) AS count
+        FROM evidence e
+        LEFT JOIN findings f ON f.evidence_id = e.id
+        WHERE e.content_json LIKE ? OR e.raw_excerpt LIKE ? OR f.title LIKE ? OR f.affected_component LIKE ?
+      `).get(
+        `%${syntheticAws}%`,
+        `%${syntheticAws}%`,
+        `%${syntheticAws}%`,
+        `%${syntheticAws}%`
+      );
+      assert.equal(unmaskedCheck.count, 0, 'Unmasked secret found in SQLite evidence or finding fields!');
+      const credentialLeak = roDb.prepare(`
+        SELECT COUNT(*) AS count
+        FROM evidence e
+        LEFT JOIN findings f ON f.evidence_id = e.id
+        WHERE e.scan_id IN (?, ?) AND (
+          e.content_json LIKE ? OR e.raw_excerpt LIKE ? OR f.title LIKE ? OR f.affected_component LIKE ? OR f.verification_instructions LIKE ?
+          OR e.content_json LIKE ? OR e.raw_excerpt LIKE ? OR f.title LIKE ? OR f.affected_component LIKE ? OR f.verification_instructions LIKE ?
+        )
+      `).get(
+        passwordClassify.json.scanId,
+        approvedPasswordCheck.json.scanId,
+        `%${syntheticAuditHash}%`,
+        `%${syntheticAuditHash}%`,
+        `%${syntheticAuditHash}%`,
+        `%${syntheticAuditHash}%`,
+        `%${syntheticAuditHash}%`,
+        `%${policyCanary}%`,
+        `%${policyCanary}%`,
+        `%${policyCanary}%`,
+        `%${policyCanary}%`,
+        `%${policyCanary}%`
+      );
+      assert.equal(credentialLeak.count, 0, 'Password audit evidence or findings persisted raw credential material.');
+      const apiEvidence = roDb.prepare(`
+        SELECT content_json, raw_excerpt FROM evidence
+        WHERE scan_id = ? AND evidence_type = 'api_sensitive_data'
+        LIMIT 1
+      `).get(apiSecurity.json.scanId);
+      assert.ok(apiEvidence, 'API security fixture should persist sensitive-field exposure evidence.');
+      assert.ok(apiEvidence.content_json.includes('\\"internalSecretToken\\":\\"[REDACTED]\\"'));
+      assert.equal(apiEvidence.content_json.includes('lab_synthetic_token_0000'), false);
+      assert.equal(apiEvidence.raw_excerpt.includes('lab_synthetic_token_0000'), false);
+      const storedHttp = roDb.prepare(`
+        SELECT request_headers_json, request_body, response_headers_json, response_body, url, path
+        FROM http_history WHERE scan_id IN (?, ?)
+      `).all(apiSecurity.json.scanId, authAccess.json.scanId);
+      assert.ok(storedHttp.length > 0, 'Expected API and authorization HTTP exchanges in history.');
+      const storedHttpText = JSON.stringify(storedHttp);
+      for (const rawCredential of ['Bearer u101', 'Bearer u102', 'Bearer user-token', 'Bearer admin-token']) {
+        assert.equal(storedHttpText.includes(rawCredential), false, `HTTP history persisted raw credential: ${rawCredential}`);
+      }
+      assert.equal(storedHttpText.includes('lab_synthetic_token_0000'), false);
+      assert.equal(storedHttpText.includes('awm_lab_hint_xxxx'), false);
+      const jwtEvidence = roDb.prepare(`
+        SELECT content_json, raw_excerpt FROM evidence WHERE scan_id = ? LIMIT 1
+      `).get(jwtResult.json.scanId);
+      assert.ok(jwtEvidence, 'JWT scan must retain evidence.');
+      assert.equal(jwtEvidence.content_json.includes(jwtSecretCanary), false);
+      assert.equal(jwtEvidence.raw_excerpt.includes(jwtSecretCanary), false);
       roDb.close();
 
-      return '19/19 engines positive + negative + SQLite persistence verified';
+      const report = await req('/api/reports?format=json&include_ai=false', { headers: authHeaders(adminToken) });
+      assert.equal(report.status, 200);
+      assert.match(report.headers.get('cache-control') || '', /no-store/i);
+      const reportedEngineIds = new Set(report.json.systemA_scans.map((scan) => scan.engine_id));
+      assert.ok(engineCoverage.every((engine) => reportedEngineIds.has(engine.engine_id)), 'Unified report must include every verified engine.');
+      assert.ok(report.json.systemA_findings.some((finding) => finding.engine_id === 'secrets'), 'Unified report must include the secret finding.');
+      assert.equal(report.text.includes(syntheticAws), false, 'Unified report must not expose the synthetic secret value.');
+      assert.ok(report.json.systemA_scans.some((scan) => scan.engine_id === 'exploitation'));
+      assert.ok(report.json.systemA_scans.some((scan) => scan.engine_id === 'password_audit'));
+      assert.equal(report.text.includes(syntheticAuditHash), false);
+      assert.equal(report.text.includes(syntheticAuditWord), false);
+      assert.equal(report.text.includes(jwtSecretCanary), false);
+
+      for (const format of ['markdown', 'html']) {
+        const exported = await req(`/api/reports?format=${format}&include_ai=true`, { headers: authHeaders(adminToken) });
+        assert.equal(exported.status, 200, `${format} report should be supported.`);
+        assert.match(exported.headers.get('cache-control') || '', /no-store/i);
+        for (const secret of [syntheticAws, syntheticAuditHash, syntheticAuditWord, jwtSecretCanary]) {
+          assert.equal(exported.text.includes(secret), false, `${format} report exposed a sensitive value.`);
+        }
+      }
+      for (const format of ['csv', 'pdf']) {
+        const unsupported = await req(`/api/reports?format=${format}`, { headers: authHeaders(adminToken) });
+        assert.equal(unsupported.status, 400, `${format} must not be advertised as an implemented report format.`);
+        assert.match(unsupported.headers.get('cache-control') || '', /no-store/i);
+      }
+
+      const sensitiveReadRoutes = [
+        '/api/scans',
+        '/api/findings',
+        '/api/evidence',
+        '/api/audit',
+        '/api/notifications',
+        '/api/dashboard',
+        '/api/engines/web',
+      ];
+      for (const route of sensitiveReadRoutes) {
+        const response = await req(route, { headers: authHeaders(adminToken) });
+        assert.equal(response.status, 200, `${route} retrieval should remain available.`);
+        for (const secret of [syntheticAws, syntheticAuditHash, syntheticAuditWord, jwtSecretCanary]) {
+          assert.equal(response.text.includes(secret), false, `${route} exposed a persisted sensitive value.`);
+        }
+      }
+
+      return '21/21 non-IoT engines executed positive local fixtures; selected negative cases, IoT/OT suite, evidence, approval, report, and redaction checks verified';
     });
 
     await record('6. Active Mid-Flight Scan Cancellation & Cleanup', async () => {
@@ -592,6 +1045,12 @@ async function run() {
       const caCert = new crypto.X509Certificate(caRes.text);
       assert.equal(caCert.ca, true);
       assert.equal(caCert.fingerprint256, startP.json.ca.fingerprintSha256);
+      const caDb = new DatabaseSync(DB_PATH, { readOnly: true });
+      const storedCa = caDb.prepare("SELECT value_json FROM platform_settings WHERE key = 'proxy_root_ca'").get();
+      caDb.close();
+      const caRecord = JSON.parse(storedCa.value_json);
+      assert.equal(caRecord.privateKeyEncrypted, true, 'Proxy Root CA private key must be encrypted at rest.');
+      assert.equal(storedCa.value_json.includes('PRIVATE KEY'), false, 'Database must not store the Root CA private key in plaintext.');
 
       // Real HTTP request via proxy
       const p1 = await sendViaHttpProxy(proxyPort, `${BASE}/api/fixtures/site`);
@@ -614,7 +1073,12 @@ async function run() {
         body: JSON.stringify({ action: 'toggle_intercept', enabled: true }),
       });
 
-      const heldReqPromise = sendViaHttpProxy(proxyPort, `${BASE}/api/fixtures/site/search?q=before_mod`);
+      const proxyQueueSecretCanary = 'proxy_queue_secret_canary_2026';
+      const heldReqPromise = sendViaHttpProxy(
+        proxyPort,
+        `${BASE}/api/fixtures/site/search?q=before_mod&token=${proxyQueueSecretCanary}`,
+        { Authorization: `Bearer ${proxyQueueSecretCanary}` }
+      );
       let heldItem = null;
       for (let i = 0; i < 30 && !heldItem; i++) {
         await wait(80);
@@ -624,6 +1088,15 @@ async function run() {
         );
       }
       assert.ok(heldItem, 'Live proxied request did not enter proxy_queue');
+      assert.equal(heldItem.url.includes(proxyQueueSecretCanary), false, 'Proxy queue API must redact URL credentials.');
+      assert.equal(heldItem.headers_json.includes(proxyQueueSecretCanary), false, 'Proxy queue API must redact authorization headers.');
+      const queueDb = new DatabaseSync(DB_PATH, { readOnly: true });
+      const storedQueue = queueDb
+        .prepare('SELECT url, headers_json, body FROM proxy_queue WHERE id = ?')
+        .get(heldItem.id);
+      queueDb.close();
+      assert.equal(JSON.stringify(storedQueue).includes(proxyQueueSecretCanary), false, 'Proxy queue fields must be encrypted at rest.');
+      assert.equal(storedQueue.url.startsWith('AWM-PQ:v1:'), true);
 
       const fwd = await req('/api/engines/web', {
         method: 'POST',
@@ -671,7 +1144,7 @@ async function run() {
           },
           () => {
             tlsSock.write(
-              `GET /api/fixtures/tls-echo HTTP/1.1\r\nHost: localhost:${localHttpsFixture.port}\r\nConnection: close\r\n\r\n`
+              `GET /api/fixtures/tls-echo?access_token=proxy-url-fixture-only HTTP/1.1\r\nHost: localhost:${localHttpsFixture.port}\r\nX-Api-Key: proxy-header-fixture-only\r\nConnection: close\r\n\r\n`
             );
           }
         );
@@ -684,13 +1157,24 @@ async function run() {
       });
 
       assert.match(mitmResponse, /"tlsMitmTarget":"verified"/);
+      assert.match(mitmResponse, /proxy-secret-fixture-only/);
+      assert.match(mitmResponse, /proxy-header-fixture-only/);
 
       const roDb = new DatabaseSync(DB_PATH, { readOnly: true });
       const mitmRow = roDb
-        .prepare("SELECT url, intercept_action, status_code FROM http_history WHERE intercept_action = 'mitm_forwarded' ORDER BY created_at DESC LIMIT 1")
+        .prepare("SELECT url, path, request_headers_json, response_body, intercept_action, status_code FROM http_history WHERE intercept_action = 'mitm_forwarded' ORDER BY created_at DESC LIMIT 1")
         .get();
       roDb.close();
       assert.ok(mitmRow && mitmRow.status_code === 200, 'Expected decrypted MITM exchange logged in http_history');
+      const mitmHistoryText = JSON.stringify(mitmRow);
+      for (const rawValue of [
+        'proxy-secret-fixture-only',
+        'proxy-header-fixture-only',
+        'proxy-url-fixture-only',
+      ]) {
+        assert.equal(mitmHistoryText.includes(rawValue), false, `Proxy history persisted ${rawValue}`);
+      }
+      assert.match(mitmHistoryText, /\[REDACTED\]/);
 
       const stopP = await req('/api/engines/web/proxy', {
         method: 'POST',
@@ -725,7 +1209,7 @@ async function run() {
       return `5 concurrent scans + determinism in ${elapsedMs}ms (client RSS delta ${rssDeltaMb}MB)`;
     });
 
-    await record('9. Audit Hash-Chain, Database Backup Export (VACUUM INTO) & Server Restart Recovery', async () => {
+    await record('9. Audit Chain, Encrypted Backup, Isolated Restore Verification & Server Restart Recovery', async () => {
       const verify = await req('/api/admin/backup', {
         method: 'POST',
         headers: authHeaders(adminToken),
@@ -736,16 +1220,52 @@ async function run() {
       assert.equal(verify.json.auditChain.valid, true, `Audit chain broken: ${JSON.stringify(verify.json.auditChain)}`);
       assert.ok(verify.json.auditChain.checked > 0);
 
-      // Download full atomic SQLite backup
+      // Download full atomic, authenticated-encrypted SQLite backup.
       const bkpRes = await req('/api/admin/backup', { headers: authHeaders(adminToken) });
       assert.equal(bkpRes.status, 200);
-      fs.writeFileSync(BACKUP_CHECK_PATH, bkpRes.buf);
-      const bkpDb = new DatabaseSync(BACKUP_CHECK_PATH, { readOnly: true });
-      const bkpIntegrity = bkpDb.prepare('PRAGMA integrity_check').get();
-      const bkpFindings = bkpDb.prepare('SELECT COUNT(*) as cnt FROM findings').get();
-      bkpDb.close();
-      assert.equal(bkpIntegrity.integrity_check, 'ok');
-      assert.ok(bkpFindings.cnt > 0);
+      assert.equal(bkpRes.headers.get('content-type'), 'application/vnd.awm.encrypted-backup');
+      assert.equal(bkpRes.buf.subarray(0, 8).toString('ascii'), 'AWMBKUP1');
+      assert.notEqual(bkpRes.buf.subarray(0, 16).toString('ascii'), 'SQLite format 3\u0000');
+
+      const catalog = await req('/api/admin/backup', {
+        method: 'POST',
+        headers: authHeaders(adminToken),
+        body: JSON.stringify({ action: 'catalog' }),
+      });
+      assert.equal(catalog.status, 200);
+      assert.ok(catalog.json.catalog.length >= 1);
+      assert.equal(catalog.json.catalog[0].status, 'EXPORTED');
+      assert.equal(catalog.json.catalog[0].key_version, 1);
+
+      const restore = await req('/api/admin/backup/restore-verify', {
+        method: 'POST',
+        headers: authHeaders(adminToken, { 'Content-Type': 'application/vnd.awm.encrypted-backup' }),
+        body: bkpRes.buf,
+      });
+      assert.equal(restore.status, 200, restore.text);
+      assert.equal(restore.json.verification.ok, true);
+      assert.equal(restore.json.verification.integrity, 'ok');
+      assert.equal(restore.json.verification.foreignKeyViolations, 0);
+      assert.equal(restore.json.verification.tenantIsolation.valid, true);
+      assert.ok(restore.json.verification.tableCounts.findings > 0);
+      assert.equal(restore.json.verification.sha256.length, 64);
+      assert.ok(
+        restore.json.verification.tenantIsolation.recordCountsByOrganization['org-default-enterprise'].users > 0
+      );
+      assert.ok(
+        restore.json.verification.tenantIsolation.recordCountsByOrganization[secondaryTenantId].users > 0,
+        'Isolated recovery must preserve records under their separate tenant IDs'
+      );
+
+      const tampered = Buffer.from(bkpRes.buf);
+      tampered[tampered.length - 1] ^= 0x01;
+      const tamperResult = await req('/api/admin/backup/restore-verify', {
+        method: 'POST',
+        headers: authHeaders(adminToken, { 'Content-Type': 'application/vnd.awm.encrypted-backup' }),
+        body: tampered,
+      });
+      assert.equal(tamperResult.status, 400);
+      assert.match(tamperResult.text, /BACKUP_AUTHENTICATION_FAILED/);
 
       // Inject simulated interrupted running scan, stop srv1, start srv2 -> verify session survival + orphan recovery
       const rwDb = new DatabaseSync(DB_PATH);
@@ -773,7 +1293,7 @@ async function run() {
       assert.equal(orphanRow.status, 'failed');
       assert.match(orphanRow.error_message, /Interrupted by server restart/i);
 
-      return `hash-chain (${verify.json.auditChain.checked} entries), backup (${bkpRes.buf.byteLength}B), restart recovery verified`;
+      return `hash-chain (${verify.json.auditChain.checked} entries), encrypted backup (${bkpRes.buf.byteLength}B), isolated restore and restart recovery verified`;
     });
 
     const passed = results.filter((r) => r.status === 'PASS').length;
@@ -782,7 +1302,7 @@ async function run() {
     if (localHttpsFixture) await localHttpsFixture.close().catch(() => {});
     await srv1.stop().catch(() => {});
     if (srv2) await srv2.stop().catch(() => {});
-    for (const p of [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`, BACKUP_CHECK_PATH]) {
+    for (const p of [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`]) {
       fs.rmSync(p, { force: true });
     }
   }

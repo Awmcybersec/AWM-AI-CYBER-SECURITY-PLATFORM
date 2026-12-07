@@ -355,18 +355,20 @@ async function main() {
     console.log('7/12 Digital Forensics SHA-256 preservation & verification PASSED');
 
     // 8. Incident creation + chronological timeline + Markdown export
+    const reportSecretCanary = 'soc_report_secret_value_2026';
     const incRes = await req('/api/soc/incidents', {
       method: 'POST',
       headers: authHeaders(analystToken),
       body: JSON.stringify({
         action: 'create',
         title: 'Multi-Stage Intrusion: SSH Compromise + PowerShell + SQLi Probe',
-        summary: 'Correlated incident created from live telemetry alerts.',
+        summary: `Correlated incident created from live telemetry alerts. password=${reportSecretCanary}`,
         severity: 'critical',
         alertIds: alerts.slice(0, 4).map((a) => a.id),
       }),
     });
     assert.equal(incRes.status, 201, `Incident creation failed: ${incRes.text}`);
+    assert.equal(incRes.text.includes(reportSecretCanary), false, 'Incident creation response must redact credential-like data.');
     const incidentId = incRes.json.incident.id;
     const timeline = JSON.parse(incRes.json.incident.timeline_json || '[]');
     assert.ok(timeline.length >= 4, 'Incident timeline must reconstruct correlated alerts/events');
@@ -376,6 +378,11 @@ async function main() {
     });
     assert.equal(incMdRes.status, 200);
     assert.ok(incMdRes.text.includes('AWM SOC INCIDENT REPORT'), 'Markdown incident report must format cleanly');
+    assert.equal(incMdRes.text.includes(reportSecretCanary), false, 'SOC markdown report must redact credential-like data.');
+    assert.match(incMdRes.headers.get('cache-control') || '', /no-store/i);
+    const incJsonRes = await req(`/api/soc/incidents?id=${incidentId}`, { headers: authHeaders(admin.token) });
+    assert.equal(incJsonRes.status, 200);
+    assert.equal(incJsonRes.text.includes(reportSecretCanary), false, 'SOC JSON retrieval must redact credential-like data.');
     console.log('8/12 Incident creation, timeline reconstruction & Markdown export PASSED');
 
     // 9. AI SOC Analyst deterministic offline mode citing real persisted event IDs

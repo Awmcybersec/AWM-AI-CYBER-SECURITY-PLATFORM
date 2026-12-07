@@ -37,6 +37,9 @@ export async function runReconAssessment(params: {
     .split(':')[0]
     .trim()
     .toLowerCase();
+  if (!/^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?|\[[0-9a-f:.]+\])$/.test(cleanDomain)) {
+    throw new Error('Recon target domain is invalid.');
+  }
 
   const effOrgId = params.organizationId || 'org-default-enterprise';
   const effDeptId = params.departmentId ?? null;

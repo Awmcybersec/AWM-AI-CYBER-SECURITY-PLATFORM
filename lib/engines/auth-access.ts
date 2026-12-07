@@ -29,6 +29,12 @@ export async function runAuthAccessAssessment(params: {
   highPrivStatus: number | null;
   privilegeBypassDetected: boolean;
 }> {
+  if (!/^https?:\/\//i.test(params.protectedAdminUrl)) {
+    throw new Error('Auth & Access protectedAdminUrl must be an absolute HTTP or HTTPS URL.');
+  }
+  if (!params.lowPrivilegeToken.trim()) {
+    throw new Error('A lowPrivilegeToken is required for the authorization boundary comparison.');
+  }
   const scope = validateExecutionScope({
     target: params.protectedAdminUrl,
     engineId: 'auth_access',

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Image from 'next/image';
 import {
   Plus,
@@ -1022,6 +1022,7 @@ export function AdministrationView({ currentUser }: { currentUser: UserRecord })
   const [error, setError] = useState<string | null>(null);
   const [adminNotice, setAdminNotice] = useState<string | null>(null);
   const [exportBusy, setExportBusy] = useState<string | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
     try {
@@ -1126,6 +1127,51 @@ export function AdministrationView({ currentUser }: { currentUser: UserRecord })
     }
   };
 
+  const verifyBackupRestore = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setExportBusy('restore');
+    setError(null);
+    setAdminNotice(null);
+    try {
+      const token = getAuthToken();
+      const response = await fetch('/api/admin/backup/restore-verify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/vnd.awm.encrypted-backup',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: file,
+      });
+      const responseText = await response.text();
+      let payload: {
+        error?: string;
+        verification?: {
+          schemaVersion: number;
+          sourceSchemaVersion: number;
+          tenantIsolation: { organizationCount: number };
+          plaintextBytes: number;
+        };
+      } = {};
+      try {
+        payload = JSON.parse(responseText) as typeof payload;
+      } catch {
+        throw new Error('Restore verification returned an invalid response.');
+      }
+      if (!response.ok || !payload.verification) {
+        throw new Error(payload.error || `Restore verification failed (HTTP ${response.status}).`);
+      }
+      setAdminNotice(
+        `Isolated restore verification PASS · schema ${payload.verification.sourceSchemaVersion} → ${payload.verification.schemaVersion} · ${payload.verification.tenantIsolation.organizationCount} organizations · ${Math.max(1, Math.round(payload.verification.plaintextBytes / 1024))} KB`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Restore verification failed.');
+    } finally {
+      event.target.value = '';
+      setExportBusy(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {currentUser.role === 'admin' && (
@@ -1134,10 +1180,17 @@ export function AdministrationView({ currentUser }: { currentUser: UserRecord })
             <div>
               <h2 className="text-base font-semibold text-white">Project Deliverables, Backups &amp; Integrity</h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Export clean source &amp; runtime archive ZIP, live WAL-safe SQLite database snapshots, or verify audit chain signatures.
+                Export the project archive or an encrypted database snapshot; verify backups in an isolated temporary database without replacing live data.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 text-xs">
+              <input
+                ref={restoreInputRef}
+                type="file"
+                accept=".awmbackup,application/vnd.awm.encrypted-backup"
+                className="hidden"
+                onChange={verifyBackupRestore}
+              />
               <button
                 onClick={() => downloadProtectedBlob('/api/admin/export-zip', 'awm-ai-cyber-security-platform.zip', 'Project ZIP')}
                 disabled={Boolean(exportBusy)}
@@ -1147,12 +1200,20 @@ export function AdministrationView({ currentUser }: { currentUser: UserRecord })
                 {exportBusy === 'Project ZIP' ? 'Building ZIP...' : 'Download Full Project ZIP'}
               </button>
               <button
-                onClick={() => downloadProtectedBlob('/api/admin/backup', 'awm-platform-backup.db', 'SQLite Backup')}
+                onClick={() => downloadProtectedBlob('/api/admin/backup', 'awm-platform-backup.awmbackup', 'Encrypted Backup')}
                 disabled={Boolean(exportBusy)}
                 className="px-3 py-2 bg-[#111a2e] hover:bg-slate-800 border border-slate-700 text-slate-200 font-medium rounded-lg flex items-center gap-1.5 whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5 text-sky-400" />
-                {exportBusy === 'SQLite Backup' ? 'Snapshotting...' : 'Download SQLite Backup'}
+                {exportBusy === 'Encrypted Backup' ? 'Encrypting snapshot...' : 'Download Encrypted Backup'}
+              </button>
+              <button
+                onClick={() => restoreInputRef.current?.click()}
+                disabled={Boolean(exportBusy)}
+                className="px-3 py-2 bg-[#111a2e] hover:bg-slate-800 border border-slate-700 text-slate-200 font-medium rounded-lg flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-amber-300" />
+                {exportBusy === 'restore' ? 'Verifying restore...' : 'Verify Backup Restore'}
               </button>
               <button
                 onClick={verifyIntegrity}

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requirePermission } from '@/lib/auth';
 import { getDb } from '@/lib/db';
+import { redactSensitiveData, redactSensitiveText } from '@/lib/security/redaction';
 import { filterTenantRows, getTenantScope } from '@/lib/tenant/rbac';
 import type {
   AiAgentTaskRecord,
@@ -21,7 +22,14 @@ function escapeHtml(raw: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeMarkdown(raw: unknown): string {
+  return redactSensitiveText(String(raw ?? ''), { includePersonalData: true })
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/([\\`*_{}\[\]()#+.!|>~-])/g, '\\$1');
 }
 
 export async function GET(req: NextRequest) {
@@ -31,35 +39,41 @@ export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const format = searchParams.get('format') || 'json';
   const includeAi = searchParams.get('include_ai') === 'true';
+  const noStoreHeaders = { 'Cache-Control': 'no-store, private', 'X-Content-Type-Options': 'nosniff' };
+  if (!['json', 'markdown', 'html'].includes(format)) {
+    return NextResponse.json({ error: 'Unsupported report format.' }, { status: 400, headers: noStoreHeaders });
+  }
 
   const db = getDb();
   const { organizationId } = getTenantScope(auth.ctx.user);
 
-  const assets = filterTenantRows(
+  let assets = filterTenantRows(
     auth.ctx.user,
     db.prepare('SELECT * FROM assets WHERE organization_id = ? ORDER BY created_at DESC').all(organizationId) as Array<
       AssetRecord & { organization_id?: string | null; department_id?: string | null }
     >
   );
-  const discoveredAssets = filterTenantRows(
+  let discoveredAssets = filterTenantRows(
     auth.ctx.user,
     db
       .prepare('SELECT * FROM discovered_assets WHERE organization_id = ? ORDER BY created_at DESC LIMIT 120')
       .all(organizationId) as Array<DiscoveredAssetRecord & { organization_id?: string | null; department_id?: string | null }>
   ).slice(0, 80);
-  const scans = filterTenantRows(
+  let scans = filterTenantRows(
     auth.ctx.user,
     db.prepare('SELECT * FROM scan_jobs WHERE organization_id = ? ORDER BY created_at DESC LIMIT 100').all(organizationId) as Array<
       ScanJobRecord & { organization_id?: string | null; department_id?: string | null }
     >
   ).slice(0, 60);
-  const findings = filterTenantRows(
+  let findings = filterTenantRows(
     auth.ctx.user,
     db
       .prepare(
         `SELECT f.*, e.raw_excerpt as evidence_excerpt
          FROM findings f
          LEFT JOIN evidence e ON e.id = f.evidence_id
+           AND e.organization_id = f.organization_id
+           AND (e.department_id = f.department_id OR (e.department_id IS NULL AND f.department_id IS NULL))
          WHERE f.organization_id = ? AND f.status != 'false_positive'
          ORDER BY CASE f.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 WHEN 'low' THEN 4 ELSE 5 END, f.created_at DESC`
       )
@@ -68,13 +82,15 @@ export async function GET(req: NextRequest) {
     >
   );
 
-  const remediations = filterTenantRows(
+  let remediations = filterTenantRows(
     auth.ctx.user,
     db
       .prepare(
         `SELECT rp.*, f.title as finding_title
          FROM remediation_proposals rp
          LEFT JOIN findings f ON f.id = rp.finding_id
+           AND f.organization_id = rp.organization_id
+           AND (f.department_id = rp.department_id OR (f.department_id IS NULL AND rp.department_id IS NULL))
          WHERE rp.organization_id = ?
          ORDER BY rp.created_at DESC LIMIT 80`
       )
@@ -83,28 +99,28 @@ export async function GET(req: NextRequest) {
     >
   ).slice(0, 50);
 
-  const assessments = filterTenantRows(
+  let assessments = filterTenantRows(
     auth.ctx.user,
     db
       .prepare('SELECT * FROM ai_assessments WHERE organization_id = ? ORDER BY created_at DESC LIMIT 20')
       .all(organizationId) as Array<AiAssessmentRecord & { organization_id?: string | null; department_id?: string | null }>
   ).slice(0, 10);
 
-  const aiAgentTasks = filterTenantRows(
+  let aiAgentTasks = filterTenantRows(
     auth.ctx.user,
     db
       .prepare('SELECT * FROM ai_agent_tasks WHERE organization_id = ? ORDER BY created_at DESC LIMIT 100')
       .all(organizationId) as Array<AiAgentTaskRecord & { organization_id?: string | null; department_id?: string | null }>
   ).slice(0, 60);
 
-  const approvals = filterTenantRows(
+  let approvals = filterTenantRows(
     auth.ctx.user,
     db.prepare('SELECT * FROM approvals WHERE organization_id = ? ORDER BY created_at DESC LIMIT 80').all(organizationId) as Array<
       ApprovalRecord & { organization_id?: string | null; department_id?: string | null }
     >
   ).slice(0, 40);
 
-  const aiSummaries = includeAi
+  let aiSummaries = includeAi
     ? filterTenantRows(
         auth.ctx.user,
         db
@@ -113,18 +129,31 @@ export async function GET(req: NextRequest) {
       ).slice(0, 10)
     : [];
 
-  const socIncidents = filterTenantRows(
+  let socIncidents = filterTenantRows(
     auth.ctx.user,
     db
       .prepare('SELECT * FROM soc_incidents WHERE organization_id = ? ORDER BY updated_at DESC LIMIT 40')
       .all(organizationId) as Array<SocIncidentRecord & { organization_id?: string | null; department_id?: string | null }>
   ).slice(0, 25);
-  const socAlerts = filterTenantRows(
+  let socAlerts = filterTenantRows(
     auth.ctx.user,
     db
       .prepare('SELECT * FROM soc_alerts WHERE organization_id = ? ORDER BY created_at DESC LIMIT 60')
       .all(organizationId) as Array<SocAlertRecord & { organization_id?: string | null; department_id?: string | null }>
   ).slice(0, 40);
+
+  const redactionPolicy = { includePersonalData: true };
+  assets = redactSensitiveData(assets, redactionPolicy);
+  discoveredAssets = redactSensitiveData(discoveredAssets, redactionPolicy);
+  scans = redactSensitiveData(scans, redactionPolicy);
+  findings = redactSensitiveData(findings, redactionPolicy);
+  remediations = redactSensitiveData(remediations, redactionPolicy);
+  assessments = redactSensitiveData(assessments, redactionPolicy);
+  aiAgentTasks = redactSensitiveData(aiAgentTasks, redactionPolicy);
+  approvals = redactSensitiveData(approvals, redactionPolicy);
+  aiSummaries = redactSensitiveData(aiSummaries, redactionPolicy);
+  socIncidents = redactSensitiveData(socIncidents, redactionPolicy);
+  socAlerts = redactSensitiveData(socAlerts, redactionPolicy);
 
   const limitationsSet = new Set<string>();
   for (const a of assessments) {
@@ -142,7 +171,7 @@ export async function GET(req: NextRequest) {
     const lines: string[] = [
       '# AWM AI CYBER SECURITY PLATFORM — AWM AI BUG HUNTER SECURITY ASSESSMENT REPORT',
       `Generated: ${generatedAt}`,
-      `Prepared By: ${auth.ctx.user.name} (${auth.ctx.user.email})`,
+      `Prepared By: ${escapeMarkdown(auth.ctx.user.name)} (${escapeMarkdown(auth.ctx.user.email)})`,
       'Brand Statement: Built by AWM. Engineered by Eng. Abdulkadir Mohamud.',
       '',
       '## 1. Executive & Assessment Summary (System A — Native Security Engines)',
@@ -160,19 +189,17 @@ export async function GET(req: NextRequest) {
       lines.push('No active non-false-positive findings recorded in the database.');
     } else {
       for (const f of findings) {
-        lines.push(`### [${f.severity.toUpperCase()}] ${f.title}`);
-        lines.push(`- Finding ID: ${f.id}`);
+        lines.push(`### [${escapeMarkdown(f.severity.toUpperCase())}] ${escapeMarkdown(f.title)}`);
+        lines.push(`- Finding ID: ${escapeMarkdown(f.id)}`);
         lines.push(
-          `- Engine: ${f.engine_id} | Confidence: ${f.confidence} | Validation Tier: ${f.validation_tier || 'not_verified'} | Status: ${f.status}`
+          `- Engine: ${escapeMarkdown(f.engine_id)} | Confidence: ${escapeMarkdown(f.confidence)} | Validation Tier: ${escapeMarkdown(f.validation_tier || 'not_verified')} | Status: ${escapeMarkdown(f.status)}`
         );
-        lines.push(`- Affected Component: ${f.affected_component}`);
-        lines.push(`- Detection Method: ${f.detection_method}`);
-        lines.push(`- Verification: ${f.verification_instructions}`);
-        lines.push(`- Remediation: ${f.remediation_guidance}`);
+        lines.push(`- Affected Component: ${escapeMarkdown(f.affected_component)}`);
+        lines.push(`- Detection Method: ${escapeMarkdown(f.detection_method)}`);
+        lines.push(`- Verification: ${escapeMarkdown(f.verification_instructions)}`);
+        lines.push(`- Remediation: ${escapeMarkdown(f.remediation_guidance)}`);
         if (f.evidence_excerpt) {
-          lines.push('```text');
-          lines.push(f.evidence_excerpt.slice(0, 800));
-          lines.push('```');
+          lines.push(`- Evidence excerpt: ${escapeMarkdown(f.evidence_excerpt.slice(0, 800))}`);
         }
         lines.push('');
       }
@@ -184,9 +211,9 @@ export async function GET(req: NextRequest) {
     } else {
       for (const rp of remediations) {
         lines.push(
-          `- **${rp.title}** (${rp.finding_title || rp.finding_id}) | Approval: \`${rp.status}\` | Retest Outcome: \`${rp.retest_status}\``
+          `- **${escapeMarkdown(rp.title)}** (${escapeMarkdown(rp.finding_title || rp.finding_id)}) | Approval: \`${escapeMarkdown(rp.status)}\` | Retest Outcome: \`${escapeMarkdown(rp.retest_status)}\``
         );
-        if (rp.retest_notes) lines.push(`  - Retest Notes: ${rp.retest_notes}`);
+        if (rp.retest_notes) lines.push(`  - Retest Notes: ${escapeMarkdown(rp.retest_notes)}`);
       }
     }
     lines.push('');
@@ -195,19 +222,19 @@ export async function GET(req: NextRequest) {
     if (limitations.length === 0) {
       lines.push('- Standard runtime scope constraints applied (userspace TCP connect; non-destructive probes only).');
     } else {
-      for (const lim of limitations) lines.push(`- ${lim}`);
+      for (const lim of limitations) lines.push(`- ${escapeMarkdown(lim)}`);
     }
     lines.push('');
 
     lines.push('## 5. AI Agent Activity History & Human Approval Audit');
     lines.push(`- Total Logged Agent Tasks: ${aiAgentTasks.length}`);
     for (const t of aiAgentTasks.slice(0, 20)) {
-      lines.push(`  - [${t.status}] ${t.agent_name}: ${t.task_title}`);
+      lines.push(`  - [${escapeMarkdown(t.status)}] ${escapeMarkdown(t.agent_name)}: ${escapeMarkdown(t.task_title)}`);
     }
     lines.push(`- Total Human Approvals: ${approvals.length}`);
     for (const ap of approvals.slice(0, 15)) {
       lines.push(
-        `  - [${ap.status}] engine=${ap.engine_id} requested_by=${ap.requested_by} decided_by=${ap.approved_by || 'pending'}`
+        `  - [${escapeMarkdown(ap.status)}] engine=${escapeMarkdown(ap.engine_id)} requested_by=${escapeMarkdown(ap.requested_by)} decided_by=${escapeMarkdown(ap.approved_by || 'pending')}`
       );
     }
 
@@ -215,9 +242,9 @@ export async function GET(req: NextRequest) {
       lines.push('');
       lines.push('## 6. System B — AI Security Intelligence Notes (Hypotheses Requiring Human Verification)');
       for (const ai of aiSummaries) {
-        lines.push(`### ${ai.analysis_type} (${ai.model_id} · ${ai.created_at})`);
+        lines.push(`### ${escapeMarkdown(ai.analysis_type)} (${escapeMarkdown(ai.model_id)} · ${escapeMarkdown(ai.created_at)})`);
         lines.push('> Note: AI-Generated Hypothesis — Derived from System A findings.');
-        lines.push(ai.response_markdown);
+        lines.push(`> ${escapeMarkdown(ai.response_markdown)}`);
         lines.push('');
       }
     }
@@ -231,12 +258,12 @@ export async function GET(req: NextRequest) {
     } else {
       for (const inc of socIncidents.slice(0, 15)) {
         lines.push(
-          `- **Incident [${inc.severity.toUpperCase()} · ${inc.status}]**: ${inc.title} (ID: \`${inc.id}\`)`
+          `- **Incident [${escapeMarkdown(inc.severity.toUpperCase())} · ${escapeMarkdown(inc.status)}]**: ${escapeMarkdown(inc.title)} (ID: \`${escapeMarkdown(inc.id)}\`)`
         );
       }
       for (const al of socAlerts.slice(0, 15)) {
         lines.push(
-          `- **Alert [${al.severity.toUpperCase()} · ${al.verification_tier}]**: ${al.title} (MITRE: ${al.mitre_technique || 'n/a'})`
+          `- **Alert [${escapeMarkdown(al.severity.toUpperCase())} · ${escapeMarkdown(al.verification_tier)}]**: ${escapeMarkdown(al.title)} (MITRE: ${escapeMarkdown(al.mitre_technique || 'n/a')})`
         );
       }
     }
@@ -246,6 +273,7 @@ export async function GET(req: NextRequest) {
       headers: {
         'Content-Type': 'text/markdown; charset=utf-8',
         'Content-Disposition': 'attachment; filename="awm-security-report.md"',
+        ...noStoreHeaders,
       },
     });
   }
@@ -358,11 +386,12 @@ export async function GET(req: NextRequest) {
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Disposition': 'inline; filename="awm-security-report.html"',
+        ...noStoreHeaders,
       },
     });
   }
 
-  return NextResponse.json({
+  return NextResponse.json(redactSensitiveData({
     reportTitle: 'AWM AI BUG HUNTER — Assessment Report',
     brandStatement: 'Built by AWM. Engineered by Eng. Abdulkadir Mohamud.',
     generatedAt,
@@ -379,5 +408,5 @@ export async function GET(req: NextRequest) {
     systemB_aiHypotheses: aiSummaries,
     soc_incidents: socIncidents,
     soc_alerts: socAlerts,
-  });
+  }, redactionPolicy), { headers: noStoreHeaders });
 }

@@ -181,6 +181,9 @@ export async function runTemplateScanner(params: {
   templatesExecuted: number;
   matches: Array<{ templateId: string; name: string; severity: Severity; matchedUrl: string; evidence: string }>;
 }> {
+  if (!/^https?:\/\//i.test(params.baseUrl)) {
+    throw new Error('Template scanner baseUrl must be an absolute HTTP or HTTPS URL.');
+  }
   const effOrgId = params.organizationId || 'org-default-enterprise';
   const effDeptId = params.departmentId ?? null;
 

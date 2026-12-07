@@ -44,6 +44,12 @@ export async function runSafeSqliAssessment(params: {
   approvalId?: string | null;
   startedBy: string;
 }): Promise<{ scanId: string; observations: SqliTestObservation[]; findingsCreated: number }> {
+  if (!/^https?:\/\//i.test(params.targetUrl)) {
+    throw new Error('SQLi targetUrl must be an absolute HTTP or HTTPS URL.');
+  }
+  if (!/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(params.parameter)) {
+    throw new Error('SQLi parameter name is invalid.');
+  }
   const effOrgId = params.organizationId || 'org-default-enterprise';
   const effDeptId = params.departmentId ?? null;
 

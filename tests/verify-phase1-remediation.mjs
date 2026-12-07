@@ -147,6 +147,10 @@ async function run() {
     assert.equal(healthNoKey.status, 200);
     assert.equal(healthNoKey.json.secretKeyConfigured, false);
 
+    const backupWithoutKey = await api(srv1.baseUrl, '/api/admin/backup', adminToken);
+    assert.equal(backupWithoutKey.status, 503, 'Encrypted backup export must fail closed without an encryption key');
+    assert.match(backupWithoutKey.text, /BACKUP_KEY_UNAVAILABLE/);
+
     // Telecom credential encryption must fail closed with 503 when AWM_SECRET_KEY is unset
     const failClosed = await api(srv1.baseUrl, '/api/telecom', adminToken, {
       method: 'POST',
@@ -167,6 +171,8 @@ async function run() {
   // Restart with AWM_SECRET_KEY v1
   const KEY_V1 = 'awm-phase1-key-v1-material-32bytes-!!';
   const KEY_V2 = 'awm-phase1-key-v2-rotated-32bytes-!!';
+  let rootCaBefore;
+  let cpConnectorId;
   const srv2 = startStandalone(BASE_PORT + 1, MAIN_DB, {
     AWM_SECRET_KEY: KEY_V1,
     AWM_SECRET_KEY_VERSION: '1',
@@ -186,8 +192,65 @@ async function run() {
     assert.equal(cfgOk.status, 201, `Configure telecom provider with v1 key failed: ${cfgOk.text}`);
     assert.equal(cfgOk.json.provider.has_credentials, 1);
     assert.equal(cfgOk.text.includes('CARRIER_SECRET_V1_VALUE'), false);
+
+    const queued = await api(srv2.baseUrl, '/api/engines/web', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'proxy_enqueue',
+        assetId: 'asset-local-fixture',
+        url: `http://127.0.0.1:${BASE_PORT + 1}/api/fixtures/site`,
+        method: 'POST',
+        headers: { 'X-Rotation-Test': 'rotation-header-marker' },
+        body: 'rotation-roundtrip-marker',
+      }),
+    });
+    assert.equal(queued.status, 200, `Proxy queue fixture creation failed: ${queued.text}`);
+
+    rootCaBefore = await api(srv2.baseUrl, '/api/engines/web/proxy?download=ca', adminToken);
+    assert.equal(rootCaBefore.status, 200, `Proxy Root CA setup failed: ${rootCaBefore.text}`);
+    assert.match(rootCaBefore.text, /BEGIN CERTIFICATE/);
+
+    const cpConnector = await api(srv2.baseUrl, '/api/cp', adminToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'upsert_connector',
+        connectorType: 'firewall',
+        name: 'Key Rotation Fixture Connector',
+        endpointUrl: 'https://firewall-fixture.example.invalid/health',
+        authScheme: 'bearer_token',
+        secretToken: 'CP_CONNECTOR_V1_SECRET_FIXTURE',
+      }),
+    });
+    assert.equal(cpConnector.status, 201, `Protection connector fixture creation failed: ${cpConnector.text}`);
+    cpConnectorId = cpConnector.json.connector.id;
   } finally {
     await srv2.stop();
+  }
+
+  // A v2 key must never be treated as an absent historical v1 key.
+  const srvMissingHistoryKey = startStandalone(BASE_PORT + 4, MAIN_DB, {
+    AWM_SECRET_KEY: KEY_V2,
+    AWM_SECRET_KEY_V2: KEY_V2,
+    AWM_SECRET_KEY_VERSION: '2',
+  });
+  try {
+    await srvMissingHistoryKey.waitReady();
+    const missingHistoricalKeyRotation = await api(
+      srvMissingHistoryKey.baseUrl,
+      '/api/telecom',
+      adminToken,
+      { method: 'POST', body: JSON.stringify({ action: 'rotate_secrets' }) }
+    );
+    assert.equal(missingHistoricalKeyRotation.status, 200);
+    assert.ok(
+      missingHistoricalKeyRotation.json.rotation.failedIds.some((id) => id.startsWith('provider_integration:')),
+      'Rotation must report records that require an unavailable historical key'
+    );
+    assert.ok(missingHistoricalKeyRotation.json.rotation.failedIds.some((id) => id.startsWith('proxy_queue:')));
+    assert.ok(missingHistoricalKeyRotation.json.rotation.failedIds.includes('platform_settings:proxy_root_ca'));
+    assert.equal(missingHistoricalKeyRotation.text.includes('CARRIER_SECRET_V1_VALUE'), false);
+  } finally {
+    await srvMissingHistoryKey.stop();
   }
 
   // Restart with AWM_SECRET_KEY v2 + AWM_SECRET_KEY_V1 and rotate secrets cleanly
@@ -207,6 +270,35 @@ async function run() {
     assert.ok(rotRes.json.rotation?.rotatedCount >= 1);
     assert.equal(rotRes.json.rotation?.activeVersion, 2);
     assert.deepEqual(rotRes.json.rotation?.failedIds, []);
+    assert.equal(rotRes.json.rotation?.walCheckpointed, true);
+
+    const queueAfterRotation = await api(srv3.baseUrl, '/api/engines/web', adminToken);
+    assert.equal(queueAfterRotation.status, 200);
+    assert.equal(
+      queueAfterRotation.json.proxyQueue.find((row) => row.body === 'rotation-roundtrip-marker')?.body,
+      'rotation-roundtrip-marker',
+      'Rotated proxy queue value must remain readable'
+    );
+    const rootCaAfter = await api(srv3.baseUrl, '/api/engines/web/proxy?download=ca', adminToken);
+    assert.equal(rootCaAfter.status, 200);
+    assert.equal(rootCaAfter.text, rootCaBefore.text, 'Rotated Root CA must remain readable and unchanged');
+
+    const rotatedDb = new DatabaseSync(MAIN_DB, { readOnly: true });
+    const queueRecord = rotatedDb.prepare(
+      "SELECT url FROM proxy_queue WHERE url LIKE 'AWM-PQ:v1:%' LIMIT 1"
+    ).get();
+    const rootCaRecord = rotatedDb.prepare(
+      "SELECT value_json FROM platform_settings WHERE key = 'proxy_root_ca'"
+    ).get();
+    const cpConnectorRecord = rotatedDb
+      .prepare('SELECT encrypted_secret_json FROM cp_connectors WHERE id = ?')
+      .get(cpConnectorId);
+    rotatedDb.close();
+    assert.equal(JSON.parse(queueRecord.url.slice('AWM-PQ:v1:'.length)).keyVersion, 2);
+    const storedCa = JSON.parse(rootCaRecord.value_json);
+    assert.equal(storedCa.privateKeyEncrypted, true);
+    assert.equal(JSON.parse(storedCa.keyPem).keyVersion, 2);
+    assert.equal(JSON.parse(cpConnectorRecord.encrypted_secret_json).keyVersion, 2);
     console.log('[2/6] AES-256-GCM encryption + AWM_SECRET_KEY_V1 -> V2 rotation PASSED');
 
     // -----------------------------------------------------------------------
